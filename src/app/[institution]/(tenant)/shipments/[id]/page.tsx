@@ -10,6 +10,7 @@ import { formatDateOnlyForDisplay } from "@/lib/date-only";
 import { logger } from "@/lib/logger";
 import { ROUTES } from "@/lib/routes";
 import { hasPermission } from "@/lib/permissions";
+import { parseNonNegativeQuantityInput } from "@/lib/quantity";
 
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -80,6 +81,7 @@ export default function ShipmentDetailPage() {
   const [forceEditPrompted, setForceEditPrompted] = useState(false);
   const [editing, setEditing] = useState(false);
   const [draftItems, setDraftItems] = useState<ShipmentItemRow[]>([]);
+  const [releasedInputs, setReleasedInputs] = useState<Record<number, string>>({});
   const [saving, setSaving] = useState(false);
 
   const [deleteOpen, setDeleteOpen] = useState(false);
@@ -239,12 +241,20 @@ export default function ShipmentDetailPage() {
   const handleStartEditing = () => {
     setForceEditPrompted(false);
     setDraftItems(data?.items ?? []);
+    setReleasedInputs(
+      Object.fromEntries(
+        (data?.items ?? [])
+          .filter((item) => item.id > 0 && item.goodEmergence !== null)
+          .map((item) => [item.id, String(item.goodEmergence)]),
+      ),
+    );
     setEditing(true);
   };
 
   const handleCancelEditing = () => {
     setEditing(false);
     setDraftItems(data?.items ?? []);
+    setReleasedInputs({});
     // Reset the temp id counter so a fresh edit session starts at -1.
     tempIdCounter.current = 0;
   };
@@ -288,12 +298,59 @@ export default function ShipmentDetailPage() {
     );
   }, []);
 
+  const handleReleasedChange = useCallback((itemId: number, raw: string) => {
+    setReleasedInputs((current) => ({ ...current, [itemId]: raw }));
+    setDraftItems((current) =>
+      current.map((item) => {
+        if (item.id !== itemId || item.goodEmergence === null) return item;
+        const maximum = Math.max(
+          0,
+          item.numberReceived -
+            item.emergedInTransit -
+            item.damagedInTransit -
+            item.diseasedInTransit -
+            item.parasite -
+            item.nonEmergence -
+            item.poorEmergence,
+        );
+        const parsed = parseNonNegativeQuantityInput(raw, maximum);
+        return parsed.ok ? { ...item, goodEmergence: parsed.value } : item;
+      }),
+    );
+  }, []);
+
+  const releasedErrors = useMemo(() => {
+    const errors: Record<number, string | undefined> = {};
+    for (const item of draftItems) {
+      if (item.id <= 0 || item.goodEmergence === null) continue;
+      const maximum = Math.max(
+        0,
+        item.numberReceived -
+          item.emergedInTransit -
+          item.damagedInTransit -
+          item.diseasedInTransit -
+          item.parasite -
+          item.nonEmergence -
+          item.poorEmergence,
+      );
+      const raw = releasedInputs[item.id] ?? String(item.goodEmergence);
+      const parsed = parseNonNegativeQuantityInput(raw, maximum);
+      if (!parsed.ok) errors[item.id] = parsed.error;
+    }
+    return errors;
+  }, [draftItems, releasedInputs]);
+
   const handleRemoveDraftItem = useCallback((itemId: number) => {
     setDraftItems((current) => current.filter((item) => item.id !== itemId));
   }, []);
 
   const handleSave = async () => {
     if (!data) return;
+
+    if (Object.values(releasedErrors).some(Boolean)) {
+      setErrorMessage("Correct the invalid Released values before saving.");
+      return;
+    }
 
     const original = new Map(data.items.map((item) => [item.id, item]));
     // Only consider real (positive id) draft rows when computing deletions —
@@ -307,18 +364,32 @@ export default function ShipmentDetailPage() {
         if (draft.id <= 0) return false;
         const orig = original.get(draft.id);
         if (!orig) return false;
-        return (Object.keys(METRIC_TO_API) as MetricKey[]).some((k) => orig[k] !== draft[k]);
+        return (
+          (Object.keys(METRIC_TO_API) as MetricKey[]).some((k) => orig[k] !== draft[k]) ||
+          orig.goodEmergence !== draft.goodEmergence
+        );
       })
-      .map((draft) => ({
-        id: draft.id,
-        number_received: draft.numberReceived,
-        emerged_in_transit: draft.emergedInTransit,
-        damaged_in_transit: draft.damagedInTransit,
-        diseased_in_transit: draft.diseasedInTransit,
-        parasite: draft.parasite,
-        non_emergence: draft.nonEmergence,
-        poor_emergence: draft.poorEmergence,
-      }));
+      .map((draft) => {
+        const orig = original.get(draft.id)!;
+        return {
+          id: draft.id,
+          number_received: draft.numberReceived,
+          emerged_in_transit: draft.emergedInTransit,
+          damaged_in_transit: draft.damagedInTransit,
+          diseased_in_transit: draft.diseasedInTransit,
+          parasite: draft.parasite,
+          non_emergence: draft.nonEmergence,
+          poor_emergence: draft.poorEmergence,
+          ...(orig.goodEmergence !== draft.goodEmergence &&
+          orig.goodEmergence !== null &&
+          draft.goodEmergence !== null
+            ? {
+                good_emergence: draft.goodEmergence,
+                expected_good_emergence: orig.goodEmergence,
+              }
+            : {}),
+        };
+      });
 
     const addItems = draftItems
       .filter((draft) => draft.id <= 0)
@@ -339,6 +410,7 @@ export default function ShipmentDetailPage() {
 
     if (updateItems.length === 0 && addItems.length === 0 && deleteItems.length === 0) {
       setEditing(false);
+      setReleasedInputs({});
       return;
     }
 
@@ -522,6 +594,9 @@ export default function ShipmentDetailPage() {
             items={editing ? draftItems : data.items}
             editing={editing}
             onMetricChange={handleMetricChange}
+            releasedInputs={releasedInputs}
+            releasedErrors={releasedErrors}
+            onReleasedChange={handleReleasedChange}
             onRemoveItem={handleRemoveDraftItem}
           />
         </CardContent>

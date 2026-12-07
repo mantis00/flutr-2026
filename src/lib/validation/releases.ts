@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 import { dateOnlyToUtcDate, extractDateOnly } from "@/lib/date-only";
+import { POSTGRES_INTEGER_MAX } from "@/lib/quantity";
 
 const releaseEventDateSchema = z
   .string()
@@ -23,6 +24,8 @@ const updateReleaseItemSchema = z
     quantity: z.coerce.number().int().nonnegative(),
   })
   .strict();
+
+const expectedReleaseItemSchema = updateReleaseItemSchema;
 
 const releaseLossColumns = [
   "damaged_in_transit",
@@ -105,14 +108,6 @@ export type ReleaseLossUpdate = z.infer<typeof releaseLossUpdateSchema>;
 
 export type CreateReleaseFromShipmentBody = z.infer<typeof createReleaseFromShipmentSchema>;
 
-export const updateInFlightQuantitySchema = z
-  .object({
-    quantity: z.coerce.number().int().positive(),
-  })
-  .strict();
-
-export type UpdateInFlightQuantityBody = z.infer<typeof updateInFlightQuantitySchema>;
-
 // Backwards-compatible alias for existing scaffold route imports.
 export const createReleaseBodySchema = createReleaseFromShipmentSchema;
 
@@ -121,15 +116,6 @@ export const releaseInFlightParamsSchema = z
     releaseId: z.coerce.number().int().positive(),
   })
   .strict();
-
-export const createInFlightBodySchema = z
-  .object({
-    shipment_item_id: z.coerce.number().int().positive(),
-    quantity: z.coerce.number().int().positive(),
-  })
-  .strict();
-
-export type CreateInFlightBody = z.infer<typeof createInFlightBodySchema>;
 
 const updateReleaseLossRowSchema = z
   .object({
@@ -142,12 +128,102 @@ const updateReleaseLossRowSchema = z
   })
   .strict();
 
+const expectedReleaseLossRowSchema = updateReleaseLossRowSchema;
+
+export const releaseClampConfirmationSchema = z
+  .object({
+    shipment_item_id: z.number().int().positive(),
+    good_emergence: z.number().int().nonnegative().max(POSTGRES_INTEGER_MAX),
+    number_received: z.number().int().nonnegative().max(POSTGRES_INTEGER_MAX),
+    emerged_in_transit: z.number().int().nonnegative().max(POSTGRES_INTEGER_MAX),
+    damaged_in_transit: z.number().int().nonnegative().max(POSTGRES_INTEGER_MAX),
+    diseased_in_transit: z.number().int().nonnegative().max(POSTGRES_INTEGER_MAX),
+    parasite: z.number().int().nonnegative().max(POSTGRES_INTEGER_MAX),
+    non_emergence: z.number().int().nonnegative().max(POSTGRES_INTEGER_MAX),
+    poor_emergence: z.number().int().nonnegative().max(POSTGRES_INTEGER_MAX),
+    previous_event_quantity: z.number().int().nonnegative().max(POSTGRES_INTEGER_MAX),
+    requested_event_quantity: z.number().int().nonnegative().max(POSTGRES_INTEGER_MAX),
+    maximum_released: z.number().int().nonnegative().max(POSTGRES_INTEGER_MAX),
+    resulting_good_emergence: z.number().int().nonnegative().max(POSTGRES_INTEGER_MAX),
+  })
+  .strict();
+
+export type ReleaseClampConfirmation = z.infer<typeof releaseClampConfirmationSchema>;
+
+export const createInFlightBodySchema = z
+  .object({
+    shipment_item_id: z.coerce.number().int().positive(),
+    quantity: z.coerce.number().int().positive(),
+    expected_good_emergence: z.number().int().nonnegative().max(POSTGRES_INTEGER_MAX),
+    clamp_confirmation: releaseClampConfirmationSchema.optional(),
+  })
+  .strict();
+
+type ParsedCreateInFlightBody = z.infer<typeof createInFlightBodySchema>;
+export type CreateInFlightBody = Omit<
+  ParsedCreateInFlightBody,
+  "expected_good_emergence" | "clamp_confirmation"
+> &
+  Partial<Pick<ParsedCreateInFlightBody, "expected_good_emergence" | "clamp_confirmation">>;
+
+export const updateInFlightQuantitySchema = z
+  .object({
+    quantity: z.coerce.number().int().positive(),
+    expected_quantity: z.number().int().positive().max(POSTGRES_INTEGER_MAX),
+    expected_good_emergence: z.number().int().nonnegative().max(POSTGRES_INTEGER_MAX),
+    clamp_confirmation: releaseClampConfirmationSchema.optional(),
+  })
+  .strict();
+
+type ParsedUpdateInFlightQuantityBody = z.infer<typeof updateInFlightQuantitySchema>;
+export type UpdateInFlightQuantityBody = Omit<
+  ParsedUpdateInFlightQuantityBody,
+  "expected_quantity" | "expected_good_emergence" | "clamp_confirmation"
+> &
+  Partial<
+    Pick<
+      ParsedUpdateInFlightQuantityBody,
+      "expected_quantity" | "expected_good_emergence" | "clamp_confirmation"
+    >
+  >;
+
+export const deleteInFlightBodySchema = z
+  .object({
+    expected_quantity: z.number().int().positive().max(POSTGRES_INTEGER_MAX),
+    expected_good_emergence: z.number().int().nonnegative().max(POSTGRES_INTEGER_MAX),
+    clamp_confirmation: releaseClampConfirmationSchema.optional(),
+  })
+  .strict();
+
+export type DeleteInFlightBody = z.infer<typeof deleteInFlightBodySchema>;
+
+function addUniqueShipmentItemIssues(
+  rows: Array<{ shipment_item_id: number }>,
+  path: string,
+  ctx: z.RefinementCtx,
+) {
+  const seen = new Set<number>();
+  for (const [index, row] of rows.entries()) {
+    if (seen.has(row.shipment_item_id)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Shipment items must be unique in ${path}`,
+        path: [path, index, "shipment_item_id"],
+      });
+    }
+    seen.add(row.shipment_item_id);
+  }
+}
+
 export const updateReleaseEventItemsSchema = z
   .object({
     items: z.array(updateReleaseItemSchema).default([]),
     // Edit-flow event-level losses. Distinct name from create `loss_updates`
     // to avoid mixing absolute-total and event-level semantics.
     losses: z.array(updateReleaseLossRowSchema).optional(),
+    expected_items: z.array(expectedReleaseItemSchema).default([]),
+    expected_losses: z.array(expectedReleaseLossRowSchema).default([]),
+    clamp_confirmations: z.array(releaseClampConfirmationSchema).optional().default([]),
   })
   .strict()
   .superRefine((data, ctx) => {
@@ -186,9 +262,38 @@ export const updateReleaseEventItemsSchema = z
       }
       lossSeen.add(row.shipment_item_id);
     }
+
+    addUniqueShipmentItemIssues(data.expected_items, "expected_items", ctx);
+    addUniqueShipmentItemIssues(data.expected_losses, "expected_losses", ctx);
+    addUniqueShipmentItemIssues(data.clamp_confirmations, "clamp_confirmations", ctx);
   });
 
-export type UpdateReleaseEventItemsBody = z.infer<typeof updateReleaseEventItemsSchema>;
+type ParsedUpdateReleaseEventItemsBody = z.infer<typeof updateReleaseEventItemsSchema>;
+export type UpdateReleaseEventItemsBody = Omit<
+  ParsedUpdateReleaseEventItemsBody,
+  "expected_items" | "expected_losses" | "clamp_confirmations"
+> &
+  Partial<
+    Pick<
+      ParsedUpdateReleaseEventItemsBody,
+      "expected_items" | "expected_losses" | "clamp_confirmations"
+    >
+  >;
+
+export const deleteReleaseEventSchema = z
+  .object({
+    expected_items: z.array(expectedReleaseItemSchema).default([]),
+    expected_losses: z.array(expectedReleaseLossRowSchema).default([]),
+    clamp_confirmations: z.array(releaseClampConfirmationSchema).optional().default([]),
+  })
+  .strict()
+  .superRefine((data, ctx) => {
+    addUniqueShipmentItemIssues(data.expected_items, "expected_items", ctx);
+    addUniqueShipmentItemIssues(data.expected_losses, "expected_losses", ctx);
+    addUniqueShipmentItemIssues(data.clamp_confirmations, "clamp_confirmations", ctx);
+  });
+
+export type DeleteReleaseEventBody = z.infer<typeof deleteReleaseEventSchema>;
 
 /**
  * Query schema for `GET /api/tenant/releases`. Mirrors the shipments list

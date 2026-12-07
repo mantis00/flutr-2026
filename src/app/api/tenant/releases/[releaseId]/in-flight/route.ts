@@ -77,6 +77,13 @@ export async function POST(request: NextRequest, context: RouteContext) {
         return conflict(error.message);
       }
 
+      if (
+        error.message === RELEASE_ERRORS.STALE_RELEASE_STATE ||
+        error.message === RELEASE_ERRORS.CLAMP_CONFIRMATION_REQUIRED
+      ) {
+        return conflict(error.message);
+      }
+
       if (error.message === "UNAUTHORIZED") return unauthorized();
       if (error.message === "FORBIDDEN") return forbidden();
       if (error.message === "NOT_FOUND") return notFound("Institution not found");

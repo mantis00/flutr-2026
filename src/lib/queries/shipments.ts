@@ -31,9 +31,10 @@ export type CreateShipmentPayload = Omit<CreateShipmentBody, "items"> & {
 
 export const SHIPMENT_ERRORS = {
   CANNOT_DELETE_ITEM_IN_FLIGHT: "CANNOT_DELETE_ITEM_IN_FLIGHT",
+  DUPLICATE_SHIPMENT_ITEM: "DUPLICATE_SHIPMENT_ITEM",
   GOOD_EMERGENCE_EXCEEDS_AVAILABLE: "GOOD_EMERGENCE_EXCEEDS_AVAILABLE",
-  INVALID_INVENTORY_REDUCTION: "INVALID_INVENTORY_REDUCTION",
   SHIPMENT_ITEM_NOT_FOUND: "SHIPMENT_ITEM_NOT_FOUND",
+  STALE_GOOD_EMERGENCE: "STALE_GOOD_EMERGENCE",
 } as const;
 
 /**
@@ -502,39 +503,52 @@ export async function updateShipment(
     }
 
     if (payload.update_items) {
-      for (const item of payload.update_items) {
-        // Lock the row to serialize with concurrent release creation (which also locks shipment_items)
-        const lockedRows = await tx
-          .select({
-            id: shipment_items.id,
-            goodEmergence: shipment_items.good_emergence,
-          })
-          .from(shipment_items)
-          .where(
-            and(
-              eq(shipment_items.id, item.id),
-              eq(shipment_items.institution_id, institutionId),
-              eq(shipment_items.shipment_id, shipmentId),
-            ),
-          )
-          .for("update");
+      const updateItemIds = payload.update_items.map((item) => item.id);
+      if (new Set(updateItemIds).size !== updateItemIds.length) {
+        throw new Error(SHIPMENT_ERRORS.DUPLICATE_SHIPMENT_ITEM);
+      }
 
-        if (lockedRows.length === 0) {
+      // Lock every edited item in one deterministic order. Release mutations
+      // lock the same rows, so the shared order prevents multi-item deadlocks
+      // and makes the expected-value check below observe the latest committed
+      // aggregate before any shipment write occurs.
+      const lockedRows = await tx
+        .select({
+          id: shipment_items.id,
+          goodEmergence: shipment_items.good_emergence,
+        })
+        .from(shipment_items)
+        .where(
+          and(
+            eq(shipment_items.institution_id, institutionId),
+            eq(shipment_items.shipment_id, shipmentId),
+            inArray(shipment_items.id, updateItemIds),
+          ),
+        )
+        .orderBy(asc(shipment_items.id))
+        .for("update");
+
+      if (lockedRows.length !== updateItemIds.length) {
+        throw new Error(SHIPMENT_ERRORS.SHIPMENT_ITEM_NOT_FOUND);
+      }
+
+      const lockedById = new Map(lockedRows.map((row) => [row.id, row]));
+
+      for (const item of payload.update_items) {
+        const locked = lockedById.get(item.id);
+        if (!locked) {
           throw new Error(SHIPMENT_ERRORS.SHIPMENT_ITEM_NOT_FOUND);
         }
 
-        const [inFlightRow] = await tx
-          .select({ total: sql<number>`coalesce(sum(${in_flight.quantity}), 0)` })
-          .from(in_flight)
-          .where(
-            and(
-              eq(in_flight.shipment_item_id, item.id),
-              eq(in_flight.institution_id, institutionId),
-            ),
-          );
+        const changesReleased = item.good_emergence !== undefined;
+        if (
+          changesReleased &&
+          (locked.goodEmergence === null || locked.goodEmergence !== item.expected_good_emergence)
+        ) {
+          throw new Error(SHIPMENT_ERRORS.STALE_GOOD_EMERGENCE);
+        }
 
-        const inFlightTotal = inFlightRow?.total ?? 0;
-        const goodEmergence = lockedRows[0].goodEmergence;
+        const finalGoodEmergence = changesReleased ? item.good_emergence! : locked.goodEmergence;
 
         const availableAfterUpdate =
           item.number_received -
@@ -545,12 +559,8 @@ export async function updateShipment(
           item.non_emergence -
           item.poor_emergence;
 
-        if (goodEmergence !== null && availableAfterUpdate < goodEmergence) {
+        if (finalGoodEmergence !== null && availableAfterUpdate < finalGoodEmergence) {
           throw new Error(SHIPMENT_ERRORS.GOOD_EMERGENCE_EXCEEDS_AVAILABLE);
-        }
-
-        if (availableAfterUpdate < inFlightTotal) {
-          throw new Error(SHIPMENT_ERRORS.INVALID_INVENTORY_REDUCTION);
         }
 
         await tx
@@ -563,6 +573,8 @@ export async function updateShipment(
             parasite: item.parasite,
             non_emergence: item.non_emergence,
             poor_emergence: item.poor_emergence,
+            ...(changesReleased ? { good_emergence: finalGoodEmergence } : {}),
+            updated_at: new Date(),
           })
           .where(
             and(

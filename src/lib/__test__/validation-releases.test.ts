@@ -304,9 +304,13 @@ describe("updateReleaseEventItemsSchema", () => {
 
 describe("createInFlightBodySchema", () => {
   it("accepts a valid payload", () => {
-    expect(createInFlightBodySchema.safeParse({ shipment_item_id: 1, quantity: 3 }).success).toBe(
-      true,
-    );
+    expect(
+      createInFlightBodySchema.safeParse({
+        shipment_item_id: 1,
+        quantity: 3,
+        expected_good_emergence: 4,
+      }).success,
+    ).toBe(true);
   });
 
   it("rejects zero or negative quantities", () => {
@@ -327,8 +331,20 @@ describe("createInFlightBodySchema", () => {
 
 describe("updateInFlightQuantitySchema", () => {
   it("accepts positive integer quantities", () => {
-    expect(updateInFlightQuantitySchema.safeParse({ quantity: 1 }).success).toBe(true);
-    expect(updateInFlightQuantitySchema.safeParse({ quantity: 100 }).success).toBe(true);
+    expect(
+      updateInFlightQuantitySchema.safeParse({
+        quantity: 1,
+        expected_quantity: 2,
+        expected_good_emergence: 3,
+      }).success,
+    ).toBe(true);
+    expect(
+      updateInFlightQuantitySchema.safeParse({
+        quantity: 100,
+        expected_quantity: 2,
+        expected_good_emergence: 3,
+      }).success,
+    ).toBe(true);
   });
 
   it("rejects zero, negative, and fractional quantities", () => {

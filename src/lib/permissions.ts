@@ -14,6 +14,7 @@ export type Permission =
   | "VIEW_SHIPMENTS"
   | "CREATE_RELEASE"
   | "CREATE_SHIPMENT"
+  | "EDIT_RELEASED"
   | "DELETE_SHIPMENT"
   | "VIEW_INVENTORY"
   | "EDIT_INVENTORY"
@@ -35,6 +36,7 @@ export const PERMISSION_MATRIX: Record<Role, Permission[]> = {
     "VIEW_SHIPMENTS",
     "CREATE_RELEASE",
     "CREATE_SHIPMENT",
+    "EDIT_RELEASED",
     "DELETE_SHIPMENT",
     "VIEW_INVENTORY",
     "EDIT_INVENTORY",
@@ -55,6 +57,7 @@ export const PERMISSION_MATRIX: Record<Role, Permission[]> = {
     "VIEW_SHIPMENTS",
     "CREATE_RELEASE",
     "CREATE_SHIPMENT",
+    "EDIT_RELEASED",
     "DELETE_SHIPMENT",
     "VIEW_INVENTORY",
     "EDIT_INVENTORY",
@@ -72,6 +75,7 @@ export const PERMISSION_MATRIX: Record<Role, Permission[]> = {
     "VIEW_ORGANIZATION",
     "CREATE_RELEASE",
     "CREATE_SHIPMENT",
+    "EDIT_RELEASED",
     "CHANGE_BUTTERFLY",
   ],
 };

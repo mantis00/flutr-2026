@@ -75,12 +75,12 @@ describe("computeItemEditReserve (shipment quantity controls)", () => {
     expect(computeItemEditReserve(makeItem({ goodEmergence: 12, inFlightQuantity: 7 }))).toBe(12);
   });
 
-  it("reserves the event-backed total when it exceeds aggregate Released", () => {
-    expect(computeItemEditReserve(makeItem({ goodEmergence: 7, inFlightQuantity: 12 }))).toBe(12);
+  it("uses aggregate Released even when event history is higher", () => {
+    expect(computeItemEditReserve(makeItem({ goodEmergence: 7, inFlightQuantity: 12 }))).toBe(7);
   });
 
-  it("keeps the event-backed safeguard when aggregate Released is unknown", () => {
-    expect(computeItemEditReserve(makeItem({ goodEmergence: null, inFlightQuantity: 9 }))).toBe(9);
+  it("does not treat event history as aggregate Released when the aggregate is unknown", () => {
+    expect(computeItemEditReserve(makeItem({ goodEmergence: null, inFlightQuantity: 9 }))).toBe(0);
   });
 
   it("treats a known aggregate Released zero as zero when no events exist", () => {

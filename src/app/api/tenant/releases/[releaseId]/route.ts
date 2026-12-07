@@ -11,6 +11,7 @@ import {
 } from "@/lib/api-response";
 import { requireValidBody } from "@/lib/validation/request";
 import {
+  deleteReleaseEventSchema,
   releaseInFlightParamsSchema,
   updateReleaseEventItemsSchema,
 } from "@/lib/validation/releases";
@@ -127,6 +128,13 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
       if (error.message === RELEASE_ERRORS.GOOD_EMERGENCE_UNDERFLOW) {
         return conflict(error.message);
       }
+
+      if (
+        error.message === RELEASE_ERRORS.STALE_RELEASE_STATE ||
+        error.message === RELEASE_ERRORS.CLAMP_CONFIRMATION_REQUIRED
+      ) {
+        return conflict(error.message);
+      }
     }
 
     const authError = mapAuthError(error);
@@ -154,9 +162,13 @@ export async function DELETE(request: NextRequest, context: RouteContext) {
       return invalidRequest("Invalid request parameters", paramResult.error.issues);
     }
 
+    const bodyResult = await requireValidBody(request, deleteReleaseEventSchema);
+    if ("error" in bodyResult) return bodyResult.error;
+
     await deleteTenantRelease({
       slug,
       releaseId: paramResult.data.releaseId,
+      ...bodyResult.data,
     });
 
     return ok({ deleted: true });
@@ -175,6 +187,13 @@ export async function DELETE(request: NextRequest, context: RouteContext) {
       }
 
       if (error.message === RELEASE_ERRORS.GOOD_EMERGENCE_UNDERFLOW) {
+        return conflict(error.message);
+      }
+
+      if (
+        error.message === RELEASE_ERRORS.STALE_RELEASE_STATE ||
+        error.message === RELEASE_ERRORS.CLAMP_CONFIRMATION_REQUIRED
+      ) {
         return conflict(error.message);
       }
     }

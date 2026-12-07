@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { dateOnlyToUtcDate, extractDateOnly } from "@/lib/date-only";
+import { POSTGRES_INTEGER_MAX } from "@/lib/quantity";
 import { paginatedQuerySchema } from "./pagination";
 
 /**
@@ -65,13 +66,10 @@ function validateLossesWithinReceived(
   }
 }
 
-// Deliberately has no `good_emergence` field: this schema validates untrusted input for the
-// public manual shipment create/add-item routes, and `.strict()` rejects any unrecognized key
-// outright. Widening it to accept `good_emergence` would let any tenant user with ordinary
-// shipment-create permission set Released directly through the public API, bypassing the
-// product's approved admin-only direct-editing design. The historical importer instead carries
-// the field through `createShipment()`'s own, wider parameter type (see `CreateShipmentPayload`
-// in `queries/shipments.ts`), without widening this public schema at all.
+// Deliberately has no `good_emergence` field: new manual rows start tracked at 0. Numeric Released
+// corrections are accepted only on persisted update rows, where the service applies the separate
+// semantic EDIT_RELEASED permission and the query checks the expected locked value. Historical
+// import carries the field through `createShipment()`'s wider internal payload instead.
 const shipmentItemCreateSchema = z
   .object({
     butterfly_species_id: z.number({ message: "Butterfly species is required" }).int().positive(),
@@ -152,9 +150,41 @@ const shipmentItemUpdateSchema = z
     parasite: z.number().int().min(0),
     non_emergence: z.number().int().min(0),
     poor_emergence: z.number().int().min(0),
+    good_emergence: z.number().int().min(0).max(POSTGRES_INTEGER_MAX).optional(),
+    expected_good_emergence: z.number().int().min(0).max(POSTGRES_INTEGER_MAX).optional(),
   })
   .strict()
-  .superRefine(validateLossesWithinReceived);
+  .superRefine((item, ctx) => {
+    validateLossesWithinReceived(item, ctx);
+
+    const hasReleased = item.good_emergence !== undefined;
+    const hasExpected = item.expected_good_emergence !== undefined;
+    if (hasReleased !== hasExpected) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "good_emergence and expected_good_emergence must be provided together",
+        path: [hasReleased ? "expected_good_emergence" : "good_emergence"],
+      });
+    }
+
+    if (hasReleased) {
+      const maximumReleased =
+        item.number_received -
+        item.emerged_in_transit -
+        item.damaged_in_transit -
+        item.diseased_in_transit -
+        item.parasite -
+        item.non_emergence -
+        item.poor_emergence;
+      if (item.good_emergence! > maximumReleased) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "Released cannot exceed number received minus total losses",
+          path: ["good_emergence"],
+        });
+      }
+    }
+  });
 
 /**
  * ---------------------------
@@ -204,6 +234,18 @@ export const updateShipmentBodySchema = z
           path: ["arrival_date"],
         });
       }
+    }
+
+    const seenUpdateIds = new Set<number>();
+    for (const [index, item] of (data.update_items ?? []).entries()) {
+      if (seenUpdateIds.has(item.id)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "Shipment item updates must have unique IDs",
+          path: ["update_items", index, "id"],
+        });
+      }
+      seenUpdateIds.add(item.id);
     }
   });
 

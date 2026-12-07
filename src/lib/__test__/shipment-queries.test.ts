@@ -103,7 +103,7 @@ function updateItemPayload(
   };
 }
 
-function buildItemUpdateTx(goodEmergence: number | null, inFlightTotal: number) {
+function buildItemUpdateTx(goodEmergence: number | null) {
   const itemUpdateWhere = jest.fn().mockResolvedValue(undefined);
   const itemUpdateSet = jest.fn(() => ({ where: itemUpdateWhere }));
   const tx = {
@@ -115,8 +115,7 @@ function buildItemUpdateTx(goodEmergence: number | null, inFlightTotal: number) 
 
   tx.select
     .mockImplementationOnce(() => createThenableQuery([{ id: 55 }]))
-    .mockImplementationOnce(() => createLockableQuery([{ id: 7, goodEmergence }]))
-    .mockImplementationOnce(() => createThenableQuery([{ total: inFlightTotal }]));
+    .mockImplementationOnce(() => createLockableQuery([{ id: 7, goodEmergence }]));
 
   return { tx, itemUpdateSet };
 }
@@ -240,8 +239,8 @@ describe("shipment queries", () => {
     ]);
   });
 
-  it("counts emerged_in_transit when preventing inventory reductions below released total", async () => {
-    const { tx } = buildItemUpdateTx(0, 5);
+  it("uses aggregate Released, including emerged-in-transit in the final availability bound", async () => {
+    const { tx } = buildItemUpdateTx(5);
 
     mockTransaction.mockImplementationOnce(async (callback) => callback(tx));
 
@@ -255,11 +254,11 @@ describe("shipment queries", () => {
           }),
         ],
       }),
-    ).rejects.toThrow(SHIPMENT_ERRORS.INVALID_INVENTORY_REDUCTION);
+    ).rejects.toThrow(SHIPMENT_ERRORS.GOOD_EMERGENCE_EXCEEDS_AVAILABLE);
   });
 
   it("rejects an item edit when numeric Good Emergence exceeds post-edit availability", async () => {
-    const { tx } = buildItemUpdateTx(6, 4);
+    const { tx } = buildItemUpdateTx(6);
     mockTransaction.mockImplementationOnce(async (callback) => callback(tx));
 
     await expect(
@@ -269,19 +268,21 @@ describe("shipment queries", () => {
     ).rejects.toThrow(SHIPMENT_ERRORS.GOOD_EMERGENCE_EXCEEDS_AVAILABLE);
   });
 
-  it("independently rejects an item edit when event-backed quantity exceeds availability", async () => {
-    const { tx } = buildItemUpdateTx(4, 6);
+  it("does not consult event rows when aggregate Released remains within availability", async () => {
+    const { tx } = buildItemUpdateTx(4);
     mockTransaction.mockImplementationOnce(async (callback) => callback(tx));
 
     await expect(
       updateShipment(77, 55, {
         update_items: [updateItemPayload({ number_received: 5 })],
       }),
-    ).rejects.toThrow(SHIPMENT_ERRORS.INVALID_INVENTORY_REDUCTION);
+    ).resolves.toBe(true);
+
+    expect(tx.select).toHaveBeenCalledTimes(2);
   });
 
   it("permits divergent Good Emergence and event totals when post-edit availability covers both", async () => {
-    const { tx, itemUpdateSet } = buildItemUpdateTx(8, 5);
+    const { tx, itemUpdateSet } = buildItemUpdateTx(8);
     mockTransaction.mockImplementationOnce(async (callback) => callback(tx));
 
     await expect(
@@ -305,19 +306,23 @@ describe("shipment queries", () => {
     );
   });
 
-  it("retains the event-backed guard when Good Emergence is NULL", async () => {
-    const { tx } = buildItemUpdateTx(null, 6);
+  it("preserves historical NULL while allowing other valid metric edits", async () => {
+    const { tx, itemUpdateSet } = buildItemUpdateTx(null);
     mockTransaction.mockImplementationOnce(async (callback) => callback(tx));
 
     await expect(
       updateShipment(77, 55, {
         update_items: [updateItemPayload({ number_received: 5 })],
       }),
-    ).rejects.toThrow(SHIPMENT_ERRORS.INVALID_INVENTORY_REDUCTION);
+    ).resolves.toBe(true);
+
+    expect(itemUpdateSet).toHaveBeenCalledWith(
+      expect.not.objectContaining({ good_emergence: expect.anything() }),
+    );
   });
 
   it("accepts a fully accounted item with known zero Good Emergence", async () => {
-    const { tx } = buildItemUpdateTx(0, 0);
+    const { tx } = buildItemUpdateTx(0);
     mockTransaction.mockImplementationOnce(async (callback) => callback(tx));
 
     await expect(
@@ -338,7 +343,7 @@ describe("shipment queries", () => {
   });
 
   it("requires an edited legacy-invalid item to become fully valid", async () => {
-    const { tx } = buildItemUpdateTx(10, 0);
+    const { tx } = buildItemUpdateTx(10);
     mockTransaction.mockImplementationOnce(async (callback) => callback(tx));
 
     await expect(
@@ -361,6 +366,77 @@ describe("shipment queries", () => {
 
     expect(tx.select).toHaveBeenCalledTimes(1);
     expect(headerUpdateSet).toHaveBeenCalledWith({ supplier_code: "SUP-2" });
+  });
+
+  it("updates numeric Released as an absolute stale-safe value without consulting events", async () => {
+    const { tx, itemUpdateSet } = buildItemUpdateTx(8);
+    mockTransaction.mockImplementationOnce(async (callback) => callback(tx));
+
+    await expect(
+      updateShipment(77, 55, {
+        update_items: [
+          updateItemPayload({
+            good_emergence: 0,
+            expected_good_emergence: 8,
+          }),
+        ],
+      }),
+    ).resolves.toBe(true);
+
+    expect(tx.select).toHaveBeenCalledTimes(2);
+    expect(itemUpdateSet).toHaveBeenCalledWith(expect.objectContaining({ good_emergence: 0 }));
+  });
+
+  it("rejects a stale numeric Released edit before writing", async () => {
+    const { tx, itemUpdateSet } = buildItemUpdateTx(9);
+    mockTransaction.mockImplementationOnce(async (callback) => callback(tx));
+
+    await expect(
+      updateShipment(77, 55, {
+        update_items: [
+          updateItemPayload({
+            good_emergence: 3,
+            expected_good_emergence: 8,
+          }),
+        ],
+      }),
+    ).rejects.toThrow(SHIPMENT_ERRORS.STALE_GOOD_EMERGENCE);
+
+    expect(itemUpdateSet).not.toHaveBeenCalled();
+  });
+
+  it("keeps historical NULL Released read-only", async () => {
+    const { tx, itemUpdateSet } = buildItemUpdateTx(null);
+    mockTransaction.mockImplementationOnce(async (callback) => callback(tx));
+
+    await expect(
+      updateShipment(77, 55, {
+        update_items: [
+          updateItemPayload({
+            good_emergence: 3,
+            expected_good_emergence: 0,
+          }),
+        ],
+      }),
+    ).rejects.toThrow(SHIPMENT_ERRORS.STALE_GOOD_EMERGENCE);
+
+    expect(itemUpdateSet).not.toHaveBeenCalled();
+  });
+
+  it("defensively rejects duplicate shipment item updates", async () => {
+    const tx = {
+      select: jest.fn(() => createThenableQuery([{ id: 55 }])),
+      update: jest.fn(),
+    };
+    mockTransaction.mockImplementationOnce(async (callback) => callback(tx));
+
+    await expect(
+      updateShipment(77, 55, {
+        update_items: [updateItemPayload(), updateItemPayload()],
+      }),
+    ).rejects.toThrow(SHIPMENT_ERRORS.DUPLICATE_SHIPMENT_ITEM);
+
+    expect(tx.select).toHaveBeenCalledTimes(1);
   });
 
   describe("createShipment: good_emergence and transaction-executor support", () => {

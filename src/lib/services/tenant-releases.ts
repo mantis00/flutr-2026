@@ -14,6 +14,8 @@ import { resolveTenantBySlug } from "@/lib/tenant";
 
 import type {
   CreateInFlightBody,
+  DeleteInFlightBody,
+  DeleteReleaseEventBody,
   UpdateInFlightQuantityBody,
   UpdateReleaseEventItemsBody,
 } from "@/lib/validation/releases";
@@ -40,8 +42,10 @@ type TenantInFlightByIdInput = TenantReleaseContext & {
 type CreateTenantReleaseInFlightInput = TenantReleaseByIdInput & CreateInFlightBody;
 
 type UpdateTenantReleaseInput = TenantReleaseByIdInput & UpdateReleaseEventItemsBody;
+type DeleteTenantReleaseInput = TenantReleaseByIdInput & DeleteReleaseEventBody;
 
 type UpdateTenantInFlightInput = TenantInFlightByIdInput & UpdateInFlightQuantityBody;
+type DeleteTenantInFlightInput = TenantInFlightByIdInput & DeleteInFlightBody;
 
 export async function getTenantReleases({ slug, page = 1, limit = 50 }: ListTenantReleasesInput) {
   const user = requireUser(await auth());
@@ -79,16 +83,17 @@ export async function updateTenantRelease(data: UpdateTenantReleaseInput) {
   return updateReleaseEventItems(tenantId, releaseId, updateData);
 }
 
-export async function deleteTenantRelease({ slug, releaseId }: TenantReleaseByIdInput) {
+export async function deleteTenantRelease(data: DeleteTenantReleaseInput) {
   const user = requireUser(await auth());
 
   if (!canCreateRelease(user)) {
     throw new Error("FORBIDDEN");
   }
 
+  const { slug, releaseId, ...deleteData } = data;
   const tenantId = await resolveTenantBySlug(user, slug);
 
-  return deleteReleaseEvent(tenantId, releaseId);
+  return deleteReleaseEvent(tenantId, releaseId, deleteData);
 }
 
 export async function createTenantReleaseInFlight(data: CreateTenantReleaseInFlightInput) {
@@ -117,14 +122,15 @@ export async function updateTenantInFlight(data: UpdateTenantInFlightInput) {
   return updateInFlightQuantity(tenantId, inFlightId, updateData);
 }
 
-export async function deleteTenantInFlight({ slug, inFlightId }: TenantInFlightByIdInput) {
+export async function deleteTenantInFlight(data: DeleteTenantInFlightInput) {
   const user = requireUser(await auth());
 
   if (!canCreateRelease(user)) {
     throw new Error("FORBIDDEN");
   }
 
+  const { slug, inFlightId, ...deleteData } = data;
   const tenantId = await resolveTenantBySlug(user, slug);
 
-  return deleteInFlightRow(tenantId, inFlightId);
+  return deleteInFlightRow(tenantId, inFlightId, deleteData);
 }

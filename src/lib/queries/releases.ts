@@ -1,7 +1,15 @@
-import { and, count, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, inArray, sql } from "drizzle-orm";
 
 import { db } from "@/lib/db";
 import { utcStartOfDay } from "@/lib/date-only";
+import {
+  computeReleaseAggregateAdjustment,
+  releaseClampConfirmationMatches,
+  type ReleaseAggregateAdjustment,
+  type ReleaseClampConfirmation,
+  type ReleaseLossSnapshot,
+  type ShipmentAccountingSnapshot,
+} from "@/lib/release-accounting";
 import {
   in_flight,
   release_event_losses,
@@ -13,6 +21,8 @@ import {
 import type {
   CreateInFlightBody,
   CreateReleaseFromShipmentBody,
+  DeleteInFlightBody,
+  DeleteReleaseEventBody,
   UpdateReleaseEventItemsBody,
   UpdateInFlightQuantityBody,
 } from "@/lib/validation/releases";
@@ -37,6 +47,8 @@ export const RELEASE_ERRORS = {
     "This shipment item's Released total is historically untracked (NULL) and cannot be modified by a release operation",
   GOOD_EMERGENCE_UNDERFLOW:
     "Release would reduce good emergence below zero; adjust release quantities or shipment totals first",
+  STALE_RELEASE_STATE: "Release data changed; reload before trying again",
+  CLAMP_CONFIRMATION_REQUIRED: "Confirm the exact Released adjustment before changing this release",
   INVALID_RELEASE_DATE: "Release date is invalid",
   RELEASE_DATE_BEFORE_ARRIVAL: "Release date cannot be before the shipment's arrival date",
   RELEASE_DATE_IN_FUTURE: "Release date cannot be in the future",
@@ -69,10 +81,6 @@ type ReleaseItemInput = {
   shipment_item_id: number;
   quantity: number;
 };
-
-type ReleaseLossRowInput = {
-  shipment_item_id: number;
-} & LossValues;
 
 /**
  * Create-flow loss_updates are absolute shipment_item totals. Convert those to
@@ -227,6 +235,68 @@ function sumLossValues(values: LossValues) {
     values.non_emergence +
     values.poor_emergence
   );
+}
+
+function releaseItemsMatch(
+  actual: Array<{ shipmentItemId: number; quantity: number }>,
+  expected: Array<{ shipment_item_id: number; quantity: number }>,
+): boolean {
+  if (actual.length !== expected.length) return false;
+  const expectedById = new Map(expected.map((row) => [row.shipment_item_id, row.quantity]));
+  return actual.every((row) => expectedById.get(row.shipmentItemId) === row.quantity);
+}
+
+function releaseLossRowsMatch(
+  actual: Array<{ shipmentItemId: number } & LossValues>,
+  expected: Array<{ shipment_item_id: number } & LossValues>,
+): boolean {
+  if (actual.length !== expected.length) return false;
+  const expectedById = new Map(expected.map((row) => [row.shipment_item_id, row]));
+  return actual.every((row) => {
+    const expectedRow = expectedById.get(row.shipmentItemId);
+    return !!expectedRow && LOSS_COLUMNS.every((column) => row[column] === expectedRow[column]);
+  });
+}
+
+function toAccountingSnapshot(row: LockedShipmentItem): ShipmentAccountingSnapshot {
+  return {
+    shipment_item_id: row.id,
+    good_emergence: assertGoodEmergenceTracked(row.good_emergence),
+    number_received: row.number_received,
+    emerged_in_transit: row.emerged_in_transit,
+    damaged_in_transit: row.damaged_in_transit,
+    diseased_in_transit: row.diseased_in_transit,
+    parasite: row.parasite,
+    non_emergence: row.non_emergence,
+    poor_emergence: row.poor_emergence,
+  };
+}
+
+function assertClampConfirmations(
+  adjustments: ReleaseAggregateAdjustment[],
+  confirmations: ReleaseClampConfirmation[] = [],
+): void {
+  const required = adjustments.filter((adjustment) => adjustment.requires_confirmation);
+  if (confirmations.length !== required.length) {
+    throw new Error(RELEASE_ERRORS.CLAMP_CONFIRMATION_REQUIRED);
+  }
+
+  const requiredById = new Map(
+    required.map((adjustment) => [adjustment.shipment.shipment_item_id, adjustment]),
+  );
+  for (const confirmation of confirmations) {
+    const adjustment = requiredById.get(confirmation.shipment_item_id);
+    if (!adjustment || !releaseClampConfirmationMatches(confirmation, adjustment)) {
+      throw new Error(RELEASE_ERRORS.STALE_RELEASE_STATE);
+    }
+  }
+}
+
+function assertSingleClampConfirmation(
+  adjustment: ReleaseAggregateAdjustment,
+  confirmation?: ReleaseClampConfirmation,
+): void {
+  assertClampConfirmations([adjustment], confirmation ? [confirmation] : []);
 }
 
 function assertInFlightQuantity(quantity: UpdateInFlightQuantityBody["quantity"]) {
@@ -559,6 +629,19 @@ export async function updateReleaseEventItems(
       existingLossRows.map((row) => [row.shipmentItemId, row]),
     );
 
+    if (
+      payload.expected_items !== undefined &&
+      !releaseItemsMatch(existingInFlightRows, payload.expected_items)
+    ) {
+      throw new Error(RELEASE_ERRORS.STALE_RELEASE_STATE);
+    }
+    if (
+      payload.expected_losses !== undefined &&
+      !releaseLossRowsMatch(existingLossRows, payload.expected_losses)
+    ) {
+      throw new Error(RELEASE_ERRORS.STALE_RELEASE_STATE);
+    }
+
     const desiredInFlightByShipmentItemId = new Map<number, number>(
       payload.items.map((row) => [row.shipment_item_id, row.quantity]),
     );
@@ -597,7 +680,7 @@ export async function updateReleaseEventItems(
       throw new Error(RELEASE_ERRORS.EMPTY_RELEASE_EVENT);
     }
 
-    const touchedItemIds = Array.from(touchedItemIdSet);
+    const touchedItemIds = Array.from(touchedItemIdSet).sort((a, b) => a - b);
 
     const lockedItems = await tx
       .select({
@@ -620,159 +703,74 @@ export async function updateReleaseEventItems(
           inArray(shipment_items.id, touchedItemIds),
         ),
       )
+      .orderBy(asc(shipment_items.id))
       .for("update");
 
     if (lockedItems.length !== touchedItemIds.length) {
       throw new Error(RELEASE_ERRORS.SHIPMENT_ITEM_NOT_FOUND);
     }
 
-    const lockedItemById = new Map(lockedItems.map((row) => [row.id, { ...row }]));
-    const originalLockedItemById = new Map(lockedItems.map((row) => [row.id, row]));
-    // Combined per-item patch: loss-column corrections and/or the
-    // good_emergence delta mirroring this item's in_flight quantity change.
-    // Only items with an actual change end up with an entry, so untouched
-    // items never get a write (and never get NULL-checked for good_emergence).
+    const lockedItemById = new Map(lockedItems.map((row) => [row.id, row]));
     const shipmentPatchByItemId = new Map<
       number,
       Partial<LossValues> & { good_emergence?: number }
     >();
-    // Items whose loss columns actually changed in this edit — the
-    // independent physical in_flight floor below only needs to re-check
-    // these, since an untouched item's physical reality can't have shifted.
-    const lossChangedItemIds = new Set<number>();
+    const adjustments: ReleaseAggregateAdjustment[] = [];
 
-    // Apply event-level loss deltas to shipment source-of-truth loss totals.
     for (const shipmentItemId of touchedItemIds) {
-      const existingEventLoss = toLossValues(
-        existingLossByShipmentItemId.get(shipmentItemId)
-          ? {
-              damaged_in_transit:
-                existingLossByShipmentItemId.get(shipmentItemId)!.damaged_in_transit,
-              diseased_in_transit:
-                existingLossByShipmentItemId.get(shipmentItemId)!.diseased_in_transit,
-              parasite: existingLossByShipmentItemId.get(shipmentItemId)!.parasite,
-              non_emergence: existingLossByShipmentItemId.get(shipmentItemId)!.non_emergence,
-              poor_emergence: existingLossByShipmentItemId.get(shipmentItemId)!.poor_emergence,
-            }
-          : undefined,
-      );
+      const locked = lockedItemById.get(shipmentItemId);
+      if (!locked) throw new Error(RELEASE_ERRORS.SHIPMENT_ITEM_NOT_FOUND);
+
+      const existingEventLossRow = existingLossByShipmentItemId.get(shipmentItemId);
+      const existingEventLoss = toLossValues(existingEventLossRow);
       const desiredEventLoss = desiredLossByShipmentItemId.get(shipmentItemId) ?? toLossValues();
-      const row = lockedItemById.get(shipmentItemId);
-      const originalRow = originalLockedItemById.get(shipmentItemId);
-      if (!row || !originalRow) {
-        throw new Error(RELEASE_ERRORS.SHIPMENT_ITEM_NOT_FOUND);
-      }
-
-      for (const column of LOSS_COLUMNS) {
-        const next = row[column] + (desiredEventLoss[column] - existingEventLoss[column]);
-        if (next < 0) {
-          throw new Error(RELEASE_ERRORS.LOSS_TOTAL_UNDERFLOW);
-        }
-        row[column] = next;
-      }
-
-      const nextLosses = toLossValues({
-        damaged_in_transit: row.damaged_in_transit,
-        diseased_in_transit: row.diseased_in_transit,
-        parasite: row.parasite,
-        non_emergence: row.non_emergence,
-        poor_emergence: row.poor_emergence,
-      });
-      const originalLosses = toLossValues({
-        damaged_in_transit: originalRow.damaged_in_transit,
-        diseased_in_transit: originalRow.diseased_in_transit,
-        parasite: originalRow.parasite,
-        non_emergence: originalRow.non_emergence,
-        poor_emergence: originalRow.poor_emergence,
-      });
-
-      const lossChanged = LOSS_COLUMNS.some(
-        (column) => nextLosses[column] !== originalLosses[column],
-      );
-      if (lossChanged) {
-        lossChangedItemIds.add(shipmentItemId);
-      }
-
-      // good_emergence mirrors the signed delta in this item's in_flight
-      // quantity for this edit. Items with no in-flight change (delta === 0,
-      // e.g. a loss-only touched item) are never NULL/underflow-checked and
-      // never written here.
       const existingQty = existingInFlightByShipmentItemId.get(shipmentItemId)?.quantity ?? 0;
       const desiredQty = desiredInFlightByShipmentItemId.get(shipmentItemId) ?? 0;
-      const goodEmergenceDelta = desiredQty - existingQty;
+      const lossChanged = LOSS_COLUMNS.some(
+        (column) => desiredEventLoss[column] !== existingEventLoss[column],
+      );
+      const quantityChanged = desiredQty !== existingQty;
 
-      if (lossChanged || goodEmergenceDelta !== 0) {
-        const patch: Partial<LossValues> & { good_emergence?: number } = lossChanged
-          ? { ...nextLosses }
-          : {};
+      const finalLosses = toLossValues();
+      for (const column of LOSS_COLUMNS) {
+        finalLosses[column] = locked[column] - existingEventLoss[column] + desiredEventLoss[column];
+      }
 
-        if (goodEmergenceDelta !== 0) {
-          patch.good_emergence = applyGoodEmergenceDelta(
-            assertGoodEmergenceTracked(row.good_emergence),
-            goodEmergenceDelta,
-          );
+      if (LOSS_COLUMNS.some((column) => finalLosses[column] < 0)) {
+        throw new Error(RELEASE_ERRORS.LOSS_TOTAL_UNDERFLOW);
+      }
+
+      const patch: Partial<LossValues> & { good_emergence?: number } = lossChanged
+        ? { ...finalLosses }
+        : {};
+
+      if (quantityChanged || lossChanged) {
+        if (locked.good_emergence === null) {
+          if (quantityChanged) throw new Error(RELEASE_ERRORS.GOOD_EMERGENCE_UNTRACKED);
+        } else {
+          const adjustment = computeReleaseAggregateAdjustment({
+            shipment: toAccountingSnapshot(locked),
+            previousEventQuantity: existingQty,
+            requestedEventQuantity: desiredQty,
+            previousEventLosses: existingEventLoss as ReleaseLossSnapshot,
+            requestedEventLosses: desiredEventLoss as ReleaseLossSnapshot,
+          });
+          if (!adjustment.accounting_valid) {
+            throw new Error(RELEASE_ERRORS.LOSS_TOTAL_UNDERFLOW);
+          }
+          adjustments.push(adjustment);
+          patch.good_emergence = adjustment.resulting_good_emergence;
         }
-
         shipmentPatchByItemId.set(shipmentItemId, patch);
       }
     }
 
-    // Independent physical in_flight safeguard: a loss correction on an item
-    // must not drop post-loss availability below butterflies genuinely
-    // already in flight across every release event for that item, even when
-    // that actual total diverges from the aggregate good_emergence baseline
-    // checked below. Queried once, grouped, only for items whose losses
-    // actually changed, inside the same transaction as the shipment_items
-    // row locks above so the totals read here are transactionally consistent
-    // with those locks.
-    const lossChangedIds = Array.from(lossChangedItemIds);
-    const inFlightTotalsForLossChanges =
-      lossChangedIds.length > 0
-        ? await tx
-            .select({
-              shipmentItemId: in_flight.shipment_item_id,
-              total: sql<number>`coalesce(sum(${in_flight.quantity}), 0)::int`.as("total"),
-            })
-            .from(in_flight)
-            .where(
-              and(
-                eq(in_flight.institution_id, institutionId),
-                inArray(in_flight.shipment_item_id, lossChangedIds),
-              ),
-            )
-            .groupBy(in_flight.shipment_item_id)
-        : [];
-    const inFlightTotalByShipmentItemId = new Map(
-      inFlightTotalsForLossChanges.map((row) => [row.shipmentItemId, row.total]),
-    );
-
-    // Validate desired in-flight quantities against post-loss shipment state.
-    // `good_emergence` on the already-locked row is the authoritative total
-    // already released for this item; subtracting this event's own existing
-    // contribution avoids double-counting the quantity being replaced.
-    for (const shipmentItemId of touchedItemIds) {
-      const locked = lockedItemById.get(shipmentItemId);
-      if (!locked) {
-        throw new Error(RELEASE_ERRORS.SHIPMENT_ITEM_NOT_FOUND);
-      }
-
-      const existingEventInFlight =
-        existingInFlightByShipmentItemId.get(shipmentItemId)?.quantity ?? 0;
-      const desiredEventInFlight = desiredInFlightByShipmentItemId.get(shipmentItemId) ?? 0;
-      const alreadyReleased = (locked.good_emergence ?? 0) - existingEventInFlight;
-      const remaining = calculateRemaining(locked, alreadyReleased);
-
-      if (desiredEventInFlight > remaining) {
-        throw new Error(RELEASE_ERRORS.QUANTITY_EXCEEDS_REMAINING);
-      }
-
-      if (lossChangedItemIds.has(shipmentItemId)) {
-        const totalInFlight = inFlightTotalByShipmentItemId.get(shipmentItemId) ?? 0;
-        const projectedInFlightTotal = totalInFlight - existingEventInFlight + desiredEventInFlight;
-        if (calculateRemaining(locked, projectedInFlightTotal) < 0) {
-          throw new Error(RELEASE_ERRORS.QUANTITY_EXCEEDS_REMAINING);
-        }
-      }
+    if (
+      payload.expected_items !== undefined ||
+      payload.expected_losses !== undefined ||
+      payload.clamp_confirmations !== undefined
+    ) {
+      assertClampConfirmations(adjustments, payload.clamp_confirmations);
     }
 
     const finalInFlightTotal = Array.from(desiredInFlightByShipmentItemId.values()).reduce(
@@ -934,7 +932,7 @@ export async function createReleaseFromShipment(
       ...lossUpdates.map((row) => row.shipment_item_id),
     ]);
     const shipmentItemIds = payload.items.map((item) => item.shipment_item_id);
-    const allLockedIds = Array.from(lockedIdSet);
+    const allLockedIds = Array.from(lockedIdSet).sort((a, b) => a - b);
 
     const lockedItems = await tx
       .select({
@@ -957,6 +955,7 @@ export async function createReleaseFromShipment(
           inArray(shipment_items.id, allLockedIds),
         ),
       )
+      .orderBy(asc(shipment_items.id))
       .for("update");
 
     if (lockedItems.length !== allLockedIds.length) {
@@ -1029,60 +1028,13 @@ export async function createReleaseFromShipment(
       throw new Error(RELEASE_ERRORS.SHIPMENT_ITEM_NOT_FOUND);
     }
 
-    // `good_emergence` is the authoritative "already released" total for each
-    // locked row, so capacity validation reads it directly instead of summing
-    // in_flight. Release mutations apply signed deltas but preserve any
-    // aggregate/event baseline difference. NULL (historically unknown) reads
-    // as 0 for this capacity calculation, preserving loss-only corrections;
-    // an actual release still hits assertGoodEmergenceTracked below.
-    //
-    // Guard against loss corrections that would push a non-released item's
-    // remaining below zero (i.e. losses + good_emergence > number_received).
-    // This is independent from the actual physical in_flight floor checked
-    // immediately below — good_emergence and in_flight can legitimately
-    // diverge, so neither bound substitutes for the other.
+    // `good_emergence` is the sole authoritative released aggregate. Event
+    // rows are supplementary history and may intentionally diverge.
     for (const update of lossUpdates) {
       const row = lockedMutableItems.get(update.shipment_item_id);
       if (!row) continue;
       const alreadyReleased = row.good_emergence ?? 0;
       if (calculateRemaining(row, alreadyReleased) < 0) {
-        throw new Error(RELEASE_ERRORS.QUANTITY_EXCEEDS_REMAINING);
-      }
-    }
-
-    // Independent physical in_flight safeguard: a loss correction must not
-    // drop post-loss availability below butterflies genuinely already in
-    // flight across every release event for that item, even when the actual
-    // in_flight total diverges from the aggregate good_emergence baseline
-    // checked above. Queried once per lossUpdates item, grouped, inside the
-    // same transaction as the shipment_items row locks above so the totals
-    // read here are transactionally consistent with those locks.
-    const lossUpdateItemIds = lossUpdates.map((update) => update.shipment_item_id);
-    const inFlightTotalsForLossUpdates =
-      lossUpdateItemIds.length > 0
-        ? await tx
-            .select({
-              shipmentItemId: in_flight.shipment_item_id,
-              total: sql<number>`coalesce(sum(${in_flight.quantity}), 0)::int`.as("total"),
-            })
-            .from(in_flight)
-            .where(
-              and(
-                eq(in_flight.institution_id, institutionId),
-                inArray(in_flight.shipment_item_id, lossUpdateItemIds),
-              ),
-            )
-            .groupBy(in_flight.shipment_item_id)
-        : [];
-    const inFlightTotalByItemId = new Map(
-      inFlightTotalsForLossUpdates.map((row) => [row.shipmentItemId, row.total]),
-    );
-
-    for (const update of lossUpdates) {
-      const row = lockedMutableItems.get(update.shipment_item_id);
-      if (!row) continue;
-      const inFlightTotal = inFlightTotalByItemId.get(update.shipment_item_id) ?? 0;
-      if (calculateRemaining(row, inFlightTotal) < 0) {
         throw new Error(RELEASE_ERRORS.QUANTITY_EXCEEDS_REMAINING);
       }
     }
@@ -1265,23 +1217,23 @@ export async function createInFlightForRelease(
       throw new Error(RELEASE_ERRORS.IN_FLIGHT_ALREADY_EXISTS);
     }
 
-    // good_emergence on the already-locked row is the authoritative total
-    // already released for this item; no exclusion needed since this is a
-    // brand-new row.
-    const alreadyReleased = lockedItem.good_emergence ?? 0;
-    const remaining = calculateRemaining(lockedItem, alreadyReleased);
-
-    if (payload.quantity > remaining) {
+    if (
+      payload.expected_good_emergence !== undefined &&
+      lockedItem.good_emergence !== payload.expected_good_emergence
+    ) {
+      throw new Error(RELEASE_ERRORS.STALE_RELEASE_STATE);
+    }
+    const adjustment = computeReleaseAggregateAdjustment({
+      shipment: toAccountingSnapshot(lockedItem),
+      previousEventQuantity: 0,
+      requestedEventQuantity: payload.quantity,
+    });
+    if (!adjustment.accounting_valid) {
       throw new Error(RELEASE_ERRORS.QUANTITY_EXCEEDS_REMAINING);
     }
-
-    // Dual-write: this new in_flight row's quantity is a pure addition to
-    // good_emergence. Validated before the insert so an untracked item
-    // rejects the call before anything is written.
-    const nextGoodEmergence = applyGoodEmergenceDelta(
-      assertGoodEmergenceTracked(lockedItem.good_emergence),
-      payload.quantity,
-    );
+    if (payload.expected_good_emergence !== undefined) {
+      assertSingleClampConfirmation(adjustment, payload.clamp_confirmation);
+    }
 
     const [created] = await tx
       .insert(in_flight)
@@ -1300,7 +1252,7 @@ export async function createInFlightForRelease(
 
     await tx
       .update(shipment_items)
-      .set({ good_emergence: nextGoodEmergence, updated_at: new Date() })
+      .set({ good_emergence: adjustment.resulting_good_emergence, updated_at: new Date() })
       .where(
         and(
           eq(shipment_items.id, payload.shipment_item_id),
@@ -1338,6 +1290,10 @@ export async function updateInFlightQuantity(
       throw new Error(RELEASE_ERRORS.IN_FLIGHT_NOT_FOUND);
     }
 
+    if (payload.expected_quantity !== undefined && target.quantity !== payload.expected_quantity) {
+      throw new Error(RELEASE_ERRORS.STALE_RELEASE_STATE);
+    }
+
     const [lockedItem] = await tx
       .select({
         id: shipment_items.id,
@@ -1364,28 +1320,38 @@ export async function updateInFlightQuantity(
       throw new Error(RELEASE_ERRORS.SHIPMENT_ITEM_NOT_FOUND);
     }
 
-    // good_emergence on the already-locked row is the authoritative total
-    // already released for this item; subtract this row's own prior
-    // quantity so its own existing contribution isn't double-counted.
-    const alreadyReleased = (lockedItem.good_emergence ?? 0) - target.quantity;
-    const remaining = calculateRemaining(lockedItem, alreadyReleased);
-
-    if (payload.quantity > remaining) {
-      throw new Error(RELEASE_ERRORS.QUANTITY_EXCEEDS_REMAINING);
+    if (
+      payload.expected_good_emergence !== undefined &&
+      lockedItem.good_emergence !== payload.expected_good_emergence
+    ) {
+      throw new Error(RELEASE_ERRORS.STALE_RELEASE_STATE);
+    }
+    const quantityChanged = payload.quantity !== target.quantity;
+    if (!quantityChanged && lockedItem.good_emergence === null) {
+      const [updated] = await tx
+        .update(in_flight)
+        .set({ quantity: payload.quantity, updated_at: new Date() })
+        .where(and(eq(in_flight.id, inFlightId), eq(in_flight.institution_id, institutionId)))
+        .returning({
+          id: in_flight.id,
+          releaseEventId: in_flight.release_event_id,
+          shipmentItemId: in_flight.shipment_item_id,
+          quantity: in_flight.quantity,
+        });
+      if (!updated) throw new Error(RELEASE_ERRORS.IN_FLIGHT_NOT_FOUND);
+      return updated;
     }
 
-    // Dual-write: good_emergence moves by the same signed delta as this
-    // in_flight row's quantity change. A zero delta means this call doesn't
-    // touch good_emergence at all — skip the NULL/underflow check and the
-    // write entirely, so a no-op quantity "change" on an untracked item is
-    // never rejected (nothing about good_emergence is actually happening).
-    const goodEmergenceDelta = payload.quantity - target.quantity;
-    let nextGoodEmergence: number | undefined;
-    if (goodEmergenceDelta !== 0) {
-      nextGoodEmergence = applyGoodEmergenceDelta(
-        assertGoodEmergenceTracked(lockedItem.good_emergence),
-        goodEmergenceDelta,
-      );
+    const adjustment = computeReleaseAggregateAdjustment({
+      shipment: toAccountingSnapshot(lockedItem),
+      previousEventQuantity: target.quantity,
+      requestedEventQuantity: payload.quantity,
+    });
+    if (!adjustment.accounting_valid) {
+      throw new Error(RELEASE_ERRORS.QUANTITY_EXCEEDS_REMAINING);
+    }
+    if (payload.expected_good_emergence !== undefined) {
+      assertSingleClampConfirmation(adjustment, payload.clamp_confirmation);
     }
 
     const [updated] = await tx
@@ -1403,10 +1369,10 @@ export async function updateInFlightQuantity(
       throw new Error(RELEASE_ERRORS.IN_FLIGHT_NOT_FOUND);
     }
 
-    if (nextGoodEmergence !== undefined) {
+    if (quantityChanged) {
       await tx
         .update(shipment_items)
-        .set({ good_emergence: nextGoodEmergence, updated_at: new Date() })
+        .set({ good_emergence: adjustment.resulting_good_emergence, updated_at: new Date() })
         .where(
           and(
             eq(shipment_items.id, target.shipmentItemId),
@@ -1422,7 +1388,11 @@ export async function updateInFlightQuantity(
 /**
  * Delete a single in-flight row.
  */
-export async function deleteInFlightRow(institutionId: number, inFlightId: number) {
+export async function deleteInFlightRow(
+  institutionId: number,
+  inFlightId: number,
+  payload?: DeleteInFlightBody,
+) {
   return db.transaction(async (tx) => {
     const [existing] = await tx
       .select({
@@ -1439,8 +1409,23 @@ export async function deleteInFlightRow(institutionId: number, inFlightId: numbe
       throw new Error(RELEASE_ERRORS.IN_FLIGHT_NOT_FOUND);
     }
 
+    if (payload && existing.quantity !== payload.expected_quantity) {
+      throw new Error(RELEASE_ERRORS.STALE_RELEASE_STATE);
+    }
+
     const [lockedItem] = await tx
-      .select({ id: shipment_items.id, good_emergence: shipment_items.good_emergence })
+      .select({
+        id: shipment_items.id,
+        shipment_id: shipment_items.shipment_id,
+        number_received: shipment_items.number_received,
+        emerged_in_transit: shipment_items.emerged_in_transit,
+        damaged_in_transit: shipment_items.damaged_in_transit,
+        diseased_in_transit: shipment_items.diseased_in_transit,
+        parasite: shipment_items.parasite,
+        non_emergence: shipment_items.non_emergence,
+        poor_emergence: shipment_items.poor_emergence,
+        good_emergence: shipment_items.good_emergence,
+      })
       .from(shipment_items)
       .where(
         and(
@@ -1454,13 +1439,20 @@ export async function deleteInFlightRow(institutionId: number, inFlightId: numbe
       throw new Error(RELEASE_ERRORS.SHIPMENT_ITEM_NOT_FOUND);
     }
 
-    // Dual-write: the deleted row's quantity is subtracted from
-    // good_emergence. Validated before the delete so a NULL or would-be-
-    // negative result blocks the deletion entirely (nothing removed).
-    const nextGoodEmergence = applyGoodEmergenceDelta(
-      assertGoodEmergenceTracked(lockedItem.good_emergence),
-      -existing.quantity,
-    );
+    if (payload && lockedItem.good_emergence !== payload.expected_good_emergence) {
+      throw new Error(RELEASE_ERRORS.STALE_RELEASE_STATE);
+    }
+    const adjustment = computeReleaseAggregateAdjustment({
+      shipment: toAccountingSnapshot(lockedItem),
+      previousEventQuantity: existing.quantity,
+      requestedEventQuantity: 0,
+    });
+    if (!adjustment.accounting_valid) {
+      throw new Error(RELEASE_ERRORS.QUANTITY_EXCEEDS_REMAINING);
+    }
+    if (payload) {
+      assertSingleClampConfirmation(adjustment, payload.clamp_confirmation);
+    }
 
     const [deleted] = await tx
       .delete(in_flight)
@@ -1473,7 +1465,7 @@ export async function deleteInFlightRow(institutionId: number, inFlightId: numbe
 
     await tx
       .update(shipment_items)
-      .set({ good_emergence: nextGoodEmergence, updated_at: new Date() })
+      .set({ good_emergence: adjustment.resulting_good_emergence, updated_at: new Date() })
       .where(
         and(
           eq(shipment_items.id, existing.shipmentItemId),
@@ -1488,10 +1480,20 @@ export async function deleteInFlightRow(institutionId: number, inFlightId: numbe
 /**
  * Delete a release event (in-flight rows cascade).
  */
-export async function deleteReleaseEvent(institutionId: number, releaseEventId: number) {
+export async function deleteReleaseEvent(
+  institutionId: number,
+  releaseEventId: number,
+  payload?: DeleteReleaseEventBody,
+) {
+  const expectedState = payload ?? {
+    expected_items: [],
+    expected_losses: [],
+    clamp_confirmations: [],
+  };
+  const enforceExpectedState = payload !== undefined;
   return db.transaction(async (tx) => {
     const [existing] = await tx
-      .select({ id: release_events.id })
+      .select({ id: release_events.id, shipmentId: release_events.shipment_id })
       .from(release_events)
       .where(
         and(
@@ -1515,6 +1517,7 @@ export async function deleteReleaseEvent(institutionId: number, releaseEventId: 
           eq(in_flight.release_event_id, releaseEventId),
         ),
       )
+      .orderBy(asc(in_flight.id))
       .for("update");
 
     const relatedLossRows = await tx
@@ -1532,17 +1535,35 @@ export async function deleteReleaseEvent(institutionId: number, releaseEventId: 
           eq(release_event_losses.institution_id, institutionId),
           eq(release_event_losses.release_event_id, releaseEventId),
         ),
-      );
+      )
+      .orderBy(asc(release_event_losses.id))
+      .for("update");
+
+    if (
+      enforceExpectedState &&
+      !releaseItemsMatch(relatedInFlightItems, expectedState.expected_items)
+    ) {
+      throw new Error(RELEASE_ERRORS.STALE_RELEASE_STATE);
+    }
+    if (
+      enforceExpectedState &&
+      !releaseLossRowsMatch(relatedLossRows, expectedState.expected_losses)
+    ) {
+      throw new Error(RELEASE_ERRORS.STALE_RELEASE_STATE);
+    }
 
     const shipmentItemIds = Array.from(
       new Set([
         ...relatedInFlightItems.map((row) => row.shipmentItemId),
         ...relatedLossRows.map((row) => row.shipmentItemId),
       ]),
-    );
+    ).sort((a, b) => a - b);
 
     let lockedShipmentItems: Array<{
       id: number;
+      shipment_id: number;
+      number_received: number;
+      emerged_in_transit: number;
       damaged_in_transit: number;
       diseased_in_transit: number;
       parasite: number;
@@ -1554,6 +1575,9 @@ export async function deleteReleaseEvent(institutionId: number, releaseEventId: 
       lockedShipmentItems = await tx
         .select({
           id: shipment_items.id,
+          shipment_id: shipment_items.shipment_id,
+          number_received: shipment_items.number_received,
+          emerged_in_transit: shipment_items.emerged_in_transit,
           damaged_in_transit: shipment_items.damaged_in_transit,
           diseased_in_transit: shipment_items.diseased_in_transit,
           parasite: shipment_items.parasite,
@@ -1565,9 +1589,11 @@ export async function deleteReleaseEvent(institutionId: number, releaseEventId: 
         .where(
           and(
             eq(shipment_items.institution_id, institutionId),
+            eq(shipment_items.shipment_id, existing.shipmentId),
             inArray(shipment_items.id, shipmentItemIds),
           ),
         )
+        .orderBy(asc(shipment_items.id))
         .for("update");
 
       if (lockedShipmentItems.length !== shipmentItemIds.length) {
@@ -1575,60 +1601,51 @@ export async function deleteReleaseEvent(institutionId: number, releaseEventId: 
       }
     }
 
-    // Combined per-item rollback patch: loss-column rollback (existing
-    // behavior) and/or the good_emergence rollback mirroring this event's
-    // deleted in_flight contribution. Both passes fully validate (and can
-    // reject the whole delete) before any write happens below.
     const lockedById = new Map(lockedShipmentItems.map((row) => [row.id, row]));
     const shipmentPatchByItemId = new Map<
       number,
       Partial<LossValues> & { good_emergence?: number }
     >();
 
-    for (const lossRow of relatedLossRows) {
-      const locked = lockedById.get(lossRow.shipmentItemId);
+    const inFlightById = new Map(
+      relatedInFlightItems.map((row) => [row.shipmentItemId, row.quantity]),
+    );
+    const lossById = new Map(relatedLossRows.map((row) => [row.shipmentItemId, row]));
+    const adjustments: ReleaseAggregateAdjustment[] = [];
+
+    for (const shipmentItemId of shipmentItemIds) {
+      const locked = lockedById.get(shipmentItemId);
       if (!locked) {
         throw new Error(RELEASE_ERRORS.SHIPMENT_ITEM_NOT_FOUND);
       }
+      const eventLosses = toLossValues(lossById.get(shipmentItemId));
+      const previousQuantity = inFlightById.get(shipmentItemId) ?? 0;
+      const patch: Partial<LossValues> & { good_emergence?: number } = {};
+      if (lossById.has(shipmentItemId)) {
+        Object.assign(patch, computeDeleteLossRollbackPatch(toLossValues(locked), eventLosses));
+      }
 
-      const patch = computeDeleteLossRollbackPatch(
-        toLossValues({
-          damaged_in_transit: locked.damaged_in_transit,
-          diseased_in_transit: locked.diseased_in_transit,
-          parasite: locked.parasite,
-          non_emergence: locked.non_emergence,
-          poor_emergence: locked.poor_emergence,
-        }),
-        toLossValues({
-          damaged_in_transit: lossRow.damaged_in_transit,
-          diseased_in_transit: lossRow.diseased_in_transit,
-          parasite: lossRow.parasite,
-          non_emergence: lossRow.non_emergence,
-          poor_emergence: lossRow.poor_emergence,
-        }),
-      );
-
-      shipmentPatchByItemId.set(lossRow.shipmentItemId, {
-        ...shipmentPatchByItemId.get(lossRow.shipmentItemId),
-        ...patch,
-      });
+      if (locked.good_emergence === null) {
+        if (previousQuantity > 0) throw new Error(RELEASE_ERRORS.GOOD_EMERGENCE_UNTRACKED);
+      } else if (previousQuantity > 0) {
+        const adjustment = computeReleaseAggregateAdjustment({
+          shipment: toAccountingSnapshot(locked),
+          previousEventQuantity: previousQuantity,
+          requestedEventQuantity: 0,
+          previousEventLosses: eventLosses as ReleaseLossSnapshot,
+          requestedEventLosses: toLossValues() as ReleaseLossSnapshot,
+        });
+        if (!adjustment.accounting_valid) {
+          throw new Error(RELEASE_ERRORS.LOSS_TOTAL_UNDERFLOW);
+        }
+        adjustments.push(adjustment);
+        patch.good_emergence = adjustment.resulting_good_emergence;
+      }
+      shipmentPatchByItemId.set(shipmentItemId, patch);
     }
 
-    for (const inFlightRow of relatedInFlightItems) {
-      const locked = lockedById.get(inFlightRow.shipmentItemId);
-      if (!locked) {
-        throw new Error(RELEASE_ERRORS.SHIPMENT_ITEM_NOT_FOUND);
-      }
-
-      const nextGoodEmergence = applyGoodEmergenceDelta(
-        assertGoodEmergenceTracked(locked.good_emergence),
-        -inFlightRow.quantity,
-      );
-
-      shipmentPatchByItemId.set(inFlightRow.shipmentItemId, {
-        ...shipmentPatchByItemId.get(inFlightRow.shipmentItemId),
-        good_emergence: nextGoodEmergence,
-      });
+    if (enforceExpectedState) {
+      assertClampConfirmations(adjustments, expectedState.clamp_confirmations);
     }
 
     for (const [shipmentItemId, patch] of shipmentPatchByItemId) {

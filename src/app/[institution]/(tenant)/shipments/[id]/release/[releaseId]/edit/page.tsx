@@ -18,6 +18,14 @@ import {
 } from "@/components/ui/alert-dialog";
 import { formatDateOnlyForDisplay } from "@/lib/date-only";
 import { ROUTES } from "@/lib/routes";
+import {
+  buildReleaseClampConfirmation,
+  computeReleaseAggregateAdjustment,
+  ZERO_RELEASE_LOSSES,
+  type ReleaseAggregateAdjustment,
+  type ReleaseClampConfirmation,
+  type ReleaseLossSnapshot,
+} from "@/lib/release-accounting";
 
 import {
   ReleaseEditComposer,
@@ -53,6 +61,7 @@ export default function EditReleasePage() {
   const [saving, setSaving] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [pendingClamp, setPendingClamp] = useState<ReleaseAggregateAdjustment[] | null>(null);
 
   const tenantHeaders = useMemo(() => ({ "x-tenant-slug": slug }), [slug]);
   const detailHref = ROUTES.tenant.shipmentById(slug, shipmentId);
@@ -205,6 +214,124 @@ export default function EditReleasePage() {
     [lossValues],
   );
 
+  const expectedItems = useMemo(
+    () =>
+      (release?.items ?? []).map((item) => ({
+        shipment_item_id: item.shipmentItemId,
+        quantity: item.quantity,
+      })),
+    [release],
+  );
+
+  const expectedLosses = useMemo(
+    () =>
+      (release?.losses ?? []).map((row) => ({
+        shipment_item_id: row.shipmentItemId,
+        damaged_in_transit: row.damagedInTransit,
+        diseased_in_transit: row.diseasedInTransit,
+        parasite: row.parasite,
+        non_emergence: row.nonEmergence,
+        poor_emergence: row.poorEmergence,
+      })),
+    [release],
+  );
+
+  const computeAdjustments = useCallback(
+    (deletingRelease: boolean) => {
+      const adjustments: ReleaseAggregateAdjustment[] = [];
+      for (const item of trackedItems) {
+        if (item.goodEmergence === null) continue;
+        const originalLoss = originalLossValues[item.id] ?? ZERO_RELEASE_EDIT_LOSSES;
+        const desiredLoss = deletingRelease
+          ? ZERO_RELEASE_EDIT_LOSSES
+          : (lossValues[item.id] ?? ZERO_RELEASE_EDIT_LOSSES);
+        const toLossSnapshot = (row: ReleaseEditLossValues): ReleaseLossSnapshot => ({
+          damaged_in_transit: row.damagedInTransit,
+          diseased_in_transit: row.diseasedInTransit,
+          parasite: row.parasite,
+          non_emergence: row.nonEmergence,
+          poor_emergence: row.poorEmergence,
+        });
+        adjustments.push(
+          computeReleaseAggregateAdjustment({
+            shipment: {
+              shipment_item_id: item.id,
+              good_emergence: item.goodEmergence,
+              number_received: item.numberReceived,
+              emerged_in_transit: item.emergedInTransit,
+              damaged_in_transit: item.damagedInTransit,
+              diseased_in_transit: item.diseasedInTransit,
+              parasite: item.parasite,
+              non_emergence: item.nonEmergence,
+              poor_emergence: item.poorEmergence,
+            },
+            previousEventQuantity: originalReleaseValues[item.id] ?? 0,
+            requestedEventQuantity: deletingRelease ? 0 : (releaseValues[item.id] ?? 0),
+            previousEventLosses: toLossSnapshot(originalLoss),
+            requestedEventLosses: deletingRelease
+              ? ZERO_RELEASE_LOSSES
+              : toLossSnapshot(desiredLoss),
+          }),
+        );
+      }
+      return adjustments;
+    },
+    [lossValues, originalLossValues, originalReleaseValues, releaseValues, trackedItems],
+  );
+
+  const confirmationsFor = (adjustments: ReleaseAggregateAdjustment[]) =>
+    adjustments
+      .filter((adjustment) => adjustment.requires_confirmation)
+      .map(buildReleaseClampConfirmation);
+
+  const deleteClampAdjustments = useMemo(
+    () => computeAdjustments(true).filter((adjustment) => adjustment.requires_confirmation),
+    [computeAdjustments],
+  );
+
+  const submitSave = async (clampConfirmations: ReleaseClampConfirmation[]) => {
+    const items = trackedItems.map((item) => ({
+      shipment_item_id: item.id,
+      quantity: releaseValues[item.id] ?? 0,
+    }));
+    const losses = trackedItems.map((item) => {
+      const row = lossValues[item.id] ?? ZERO_RELEASE_EDIT_LOSSES;
+      return {
+        shipment_item_id: item.id,
+        damaged_in_transit: row.damagedInTransit,
+        diseased_in_transit: row.diseasedInTransit,
+        parasite: row.parasite,
+        non_emergence: row.nonEmergence,
+        poor_emergence: row.poorEmergence,
+      };
+    });
+
+    setSaving(true);
+    setErrorMessage(null);
+    try {
+      const response = await fetch(`/api/tenant/releases/${releaseId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", ...tenantHeaders },
+        body: JSON.stringify({
+          items,
+          losses,
+          expected_items: expectedItems,
+          expected_losses: expectedLosses,
+          clamp_confirmations: clampConfirmations,
+        }),
+      });
+      const result = await response.json().catch(() => null);
+      if (!response.ok) {
+        setErrorMessage(result?.error?.message ?? "Unable to update release.");
+        if (response.status === 409) window.location.reload();
+        return;
+      }
+      router.push(detailHref);
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleSave = async () => {
     if (!release) return;
     if (trackedItems.length === 0) {
@@ -260,33 +387,28 @@ export default function EditReleasePage() {
       return;
     }
 
-    setSaving(true);
-    setErrorMessage(null);
-    try {
-      const response = await fetch(`/api/tenant/releases/${releaseId}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json", ...tenantHeaders },
-        body: JSON.stringify({ items, losses }),
-      });
-      const result = await response.json().catch(() => null);
-      if (!response.ok) {
-        setErrorMessage(result?.error?.message ?? "Unable to update release.");
-        return;
-      }
-      router.push(detailHref);
-    } finally {
-      setSaving(false);
+    const adjustments = computeAdjustments(false);
+    const confirmations = confirmationsFor(adjustments);
+    if (confirmations.length > 0) {
+      setPendingClamp(adjustments);
+      return;
     }
+    await submitSave([]);
   };
 
-  const handleDeleteRelease = async () => {
+  const submitDeleteRelease = async (clampConfirmations: ReleaseClampConfirmation[]) => {
     setDeleteOpen(false);
     setDeleting(true);
     setErrorMessage(null);
     try {
       const response = await fetch(`/api/tenant/releases/${releaseId}`, {
         method: "DELETE",
-        headers: tenantHeaders,
+        headers: { "Content-Type": "application/json", ...tenantHeaders },
+        body: JSON.stringify({
+          expected_items: expectedItems,
+          expected_losses: expectedLosses,
+          clamp_confirmations: clampConfirmations,
+        }),
       });
       const result = await response.json().catch(() => null);
       if (!response.ok) {
@@ -295,6 +417,7 @@ export default function EditReleasePage() {
             result?.error?.message ??
               "Delete Release could not be completed because undo would reduce shipment loss totals below zero. Adjust shipment totals first, then retry.",
           );
+          window.location.reload();
           return;
         }
         setErrorMessage(result?.error?.message ?? "Unable to delete release.");
@@ -305,6 +428,11 @@ export default function EditReleasePage() {
     } finally {
       setDeleting(false);
     }
+  };
+
+  const handleDeleteRelease = async () => {
+    const adjustments = computeAdjustments(true);
+    await submitDeleteRelease(confirmationsFor(adjustments));
   };
 
   // Bad URL ids — bail to the nearest not-found boundary instead of rendering
@@ -428,10 +556,123 @@ export default function EditReleasePage() {
               prevent negative loss totals.
             </AlertDialogDescription>
           </AlertDialogHeader>
+          {deleteClampAdjustments.length > 0 && (
+            <div className="space-y-3">
+              <p className="text-sm">
+                Deleting the event is valid, but the shipment&apos;s authoritative Released total
+                must stay between zero and Received minus all losses. The event and its in-flight
+                records will still be deleted; confirm these exact Released adjustments:
+              </p>
+              <ul className="max-h-72 space-y-3 overflow-auto text-sm">
+                {deleteClampAdjustments.map((adjustment) => {
+                  const item = trackedItems.find(
+                    (candidate) => candidate.id === adjustment.shipment.shipment_item_id,
+                  );
+                  const requestedDelta =
+                    adjustment.requested_event_quantity - adjustment.previous_event_quantity;
+                  return (
+                    <li
+                      key={adjustment.shipment.shipment_item_id}
+                      className="rounded-md border p-3"
+                    >
+                      <div className="font-medium">{item?.commonName ?? "Shipment item"}</div>
+                      <div>
+                        Event quantity: {adjustment.previous_event_quantity} →{" "}
+                        {adjustment.requested_event_quantity} (requested change{" "}
+                        {requestedDelta >= 0 ? "+" : ""}
+                        {requestedDelta})
+                      </div>
+                      <div>
+                        Released: {adjustment.shipment.good_emergence} →{" "}
+                        {adjustment.resulting_good_emergence} (allowed maximum{" "}
+                        {adjustment.maximum_released})
+                      </div>
+                      <div>
+                        Received {adjustment.shipment.number_received}; emerged in transit{" "}
+                        {adjustment.shipment.emerged_in_transit}; damaged{" "}
+                        {adjustment.shipment.damaged_in_transit}; diseased{" "}
+                        {adjustment.shipment.diseased_in_transit}; parasite{" "}
+                        {adjustment.shipment.parasite}; non-emergence{" "}
+                        {adjustment.shipment.non_emergence}; poor emergence{" "}
+                        {adjustment.shipment.poor_emergence}
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          )}
           <AlertDialogFooter>
             <AlertDialogCancel disabled={deleting}>Cancel</AlertDialogCancel>
             <AlertDialogAction onClick={handleDeleteRelease} disabled={deleting}>
               {deleting ? "Deleting…" : "Delete Release"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog
+        open={pendingClamp !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingClamp(null);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Confirm Released adjustment</AlertDialogTitle>
+            <AlertDialogDescription>
+              This event change is valid, but the shipment&apos;s authoritative Released total must
+              stay between zero and Received minus all losses. The release event and its in-flight
+              quantities will still use the requested values. Confirm each exact adjustment.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <ul className="max-h-72 space-y-3 overflow-auto text-sm">
+            {pendingClamp
+              ?.filter((adjustment) => adjustment.requires_confirmation)
+              .map((adjustment) => {
+                const item = trackedItems.find(
+                  (candidate) => candidate.id === adjustment.shipment.shipment_item_id,
+                );
+                const requestedDelta =
+                  adjustment.requested_event_quantity - adjustment.previous_event_quantity;
+                return (
+                  <li key={adjustment.shipment.shipment_item_id} className="rounded-md border p-3">
+                    <div className="font-medium">{item?.commonName ?? "Shipment item"}</div>
+                    <div>
+                      Event quantity: {adjustment.previous_event_quantity} →{" "}
+                      {adjustment.requested_event_quantity} (requested change{" "}
+                      {requestedDelta >= 0 ? "+" : ""}
+                      {requestedDelta})
+                    </div>
+                    <div>
+                      Released: {adjustment.shipment.good_emergence} →{" "}
+                      {adjustment.resulting_good_emergence} (allowed maximum{" "}
+                      {adjustment.maximum_released})
+                    </div>
+                    <div>
+                      Received {adjustment.shipment.number_received}; emerged in transit{" "}
+                      {adjustment.shipment.emerged_in_transit}; damaged{" "}
+                      {adjustment.shipment.damaged_in_transit}; diseased{" "}
+                      {adjustment.shipment.diseased_in_transit}; parasite{" "}
+                      {adjustment.shipment.parasite}; non-emergence{" "}
+                      {adjustment.shipment.non_emergence}; poor emergence{" "}
+                      {adjustment.shipment.poor_emergence}
+                    </div>
+                  </li>
+                );
+              })}
+          </ul>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => {
+                if (!pendingClamp) return;
+                const confirmations = confirmationsFor(pendingClamp);
+                setPendingClamp(null);
+                void submitSave(confirmations);
+              }}
+            >
+              Confirm adjustment
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

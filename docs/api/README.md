@@ -304,17 +304,20 @@ Response shape:
 Each item includes both `goodEmergence` and `inFlightQuantity`.
 `goodEmergence` is the authoritative aggregate for shipment Released summaries,
 per-item Released displays, Remaining/completion, and release capacity.
-`inFlightQuantity` is the event-backed sum used for release history and physical-
-inventory edit/delete guards. The values may legitimately differ; neither is
-recomputed from the other.
+`inFlightQuantity` is the event-backed sum used for release history and per-event
+quantities. The values may legitimately differ; neither is recomputed from the
+other, and event totals do not impose a second shipment-accounting floor.
 
 Shipment list and detail `remaining`/`isCompleted` are computed from
 `goodEmergence`, not `in_flight`: `remaining = number_received - losses -
 good_emergence`, clamped at 0. A `null` `goodEmergence` means Released is unknown,
 not zero; it displays as Unknown and forces that item's Remaining to 0/complete.
 If any shipment item is unknown, the shipment-level Released summary is also
-Unknown. Direct `goodEmergence` editing is not part of the current shipment PATCH
-contract.
+Unknown. Shipment Force Edit may submit a numeric `good_emergence` correction for
+a tracked row only. The same update row must include `expected_good_emergence`;
+the transaction locks all touched rows in ID order and returns `409 CONFLICT` if
+the expected value is stale. `NULL` is never accepted for either field and a
+historical Unknown row cannot transition to numeric through this endpoint.
 
 ### DELETE /api/tenant/shipments/[id]
 
@@ -335,16 +338,15 @@ exact tracked value; export reverses the mapping exactly (`NULL` → blank cell,
 `0`/positive → the literal number). See "Historical shipment import/export
 contract" below for the full behavior.
 
-Capacity validation note: release create/update endpoints (and the
-`in_flight` create/update endpoints below) compute "already released" capacity
-from the target row's `good_emergence` rather than summing `in_flight`. Release
-mutations apply the same signed event delta to both stores, preserving any existing
-historical/manual baseline; they do not require equality or recompute the aggregate
-from event rows. For capacity purposes only, `NULL` `good_emergence` is treated as
-`0` already-released — not the same as the "remaining = 0" display rule above —
-which preserves the ability to apply loss-only corrections to historical rows. Any
-attempt to change a release quantity against such a row is still rejected as
-`GOOD_EMERGENCE_UNTRACKED`.
+Capacity validation note: new release capacity is computed only from the target
+row's `good_emergence`, never by summing `in_flight`. Existing release edits and
+deletes apply their signed event delta to the current aggregate and clamp the
+result to `0..(number_received - all six losses)`. A clamp requires an exact,
+stale-safe confirmation bound to the current aggregate, Received, every loss,
+the previous/requested event quantities, maximum, and result. Event quantities
+themselves are not clamped and may intentionally diverge from the aggregate.
+`NULL` rows still reject release-quantity changes, while loss-only corrections
+remain supported.
 
 ### Historical shipment import/export contract
 
@@ -487,7 +489,10 @@ that release. It is intentionally independent of the shipment's aggregate
       "non_emergence": 0,
       "poor_emergence": 2
     }
-  ]
+  ],
+  "expected_items": [{ "shipment_item_id": 101, "quantity": 8 }],
+  "expected_losses": [],
+  "clamp_confirmations": []
 }
 ```
 
@@ -497,7 +502,10 @@ that release. It is intentionally independent of the shipment's aggregate
 - A patch that results in all in-flight and all losses being 0 is rejected (`400 INVALID_REQUEST`).
 - If `losses` is omitted, existing `release_event_losses` rows are preserved (non-destructive compatibility behavior).
 - Returns `409 CONFLICT` if a touched item's `good_emergence` is `NULL`.
-- Returns `409 CONFLICT` if the edit would drive `good_emergence` below 0.
+- `expected_items` and `expected_losses` must exactly match the locked event state;
+  stale or incomplete snapshots return `409 CONFLICT`.
+- `clamp_confirmations` is empty when no clamp is needed. When a clamp is needed,
+  omitting, adding, or changing any confirmation value returns `409 CONFLICT`.
 
 `GET /api/tenant/releases/[releaseId]` response shape:
 
@@ -530,12 +538,13 @@ that release. It is intentionally independent of the shipment's aggregate
 }
 ```
 
-`DELETE /api/tenant/releases/[releaseId]`:
+`DELETE /api/tenant/releases/[releaseId]` accepts the same `expected_items`,
+`expected_losses`, and `clamp_confirmations` object (without `items`/`losses`):
 
 - Returns `200 OK` with `{ "deleted": true }` on success.
 - Returns `409 CONFLICT` when delete rollback would reduce shipment loss totals below 0.
 - Returns `409 CONFLICT` when a rolled-back item's `good_emergence` is `NULL`.
-- Returns `409 CONFLICT` when the rollback would drive `good_emergence` below 0.
+- Applies the same confirmed aggregate clamp rule as edit.
 
 ### Tenant institution PATCH contract
 
@@ -747,17 +756,19 @@ Response shape:
 `PATCH /api/tenant/in-flight/[id]` body:
 
 ```json
-{ "quantity": 5 }
+{ "quantity": 5, "expected_quantity": 4, "expected_good_emergence": 12 }
 ```
 
 - Returns `409 CONFLICT` if the target item's `good_emergence` is `NULL`.
-- Returns `409 CONFLICT` if the update would drive `good_emergence` below 0.
+- Include `clamp_confirmation` when the aggregate result must be clamped.
 
-`DELETE /api/tenant/in-flight/[id]` — no body or query params required. Returns `200 OK` with `{ "deleted": true }` on success.
+`DELETE /api/tenant/in-flight/[id]` requires a JSON body with
+`expected_quantity`, `expected_good_emergence`, and an optional
+`clamp_confirmation`. Returns `200 OK` with `{ "deleted": true }` on success.
 
 - Returns `404 NOT_FOUND` if the shipment item for this in-flight row cannot be found.
 - Returns `409 CONFLICT` if the target item's `good_emergence` is `NULL`.
-- Returns `409 CONFLICT` if the delete would drive `good_emergence` below 0.
+- Returns `409 CONFLICT` for stale expected values or a missing/mismatched clamp confirmation.
 
 ### Tenant releases/[releaseId]/in-flight contract
 
@@ -766,11 +777,13 @@ Response shape:
 ```json
 {
   "shipment_item_id": 101,
-  "quantity": 3
+  "quantity": 3,
+  "expected_good_emergence": 12
 }
 ```
 
-- `shipment_item_id` and `quantity` are required.
+- `shipment_item_id`, `quantity`, and `expected_good_emergence` are required.
+- Include `clamp_confirmation` when the aggregate result must be clamped.
 - Returns `409 CONFLICT` if the target item's `good_emergence` is `NULL`.
 
 ## Test file layout recommendation

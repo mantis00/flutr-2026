@@ -172,7 +172,7 @@ describe("createReleaseFromShipment — good_emergence dual-write", () => {
     );
   });
 
-  it("rejects a loss_updates correction that satisfies the aggregate baseline but violates the actual in_flight floor", async () => {
+  it("ignores divergent event totals when a loss-only correction fits aggregate accounting", async () => {
     const tx = setupTx();
 
     // received 100 / losses 0 / good_emergence 10 / actual sum(in_flight) 40
@@ -183,22 +183,32 @@ describe("createReleaseFromShipment — good_emergence dual-write", () => {
     mockSequence(tx.select, [
       [{ id: SHIPMENT_ID }],
       [baseShipmentItemRow({ id: 101, good_emergence: 10 })],
-      [{ shipmentItemId: 101, total: 40 }],
     ]);
     mockSequence(tx.update, [undefined]);
+    mockSequence(tx.insert, [
+      [
+        {
+          id: RELEASE_EVENT_ID,
+          shipmentId: SHIPMENT_ID,
+          releaseDate: new Date(),
+          releasedBy: "Tester",
+        },
+      ],
+      undefined,
+    ]);
 
     await expect(
       createReleaseFromShipment(INSTITUTION_ID, SHIPMENT_ID, "Tester", {
         items: [],
         loss_updates: [{ shipment_item_id: 101, poor_emergence: 90 }],
       }),
-    ).rejects.toThrow(RELEASE_ERRORS.QUANTITY_EXCEEDS_REMAINING);
+    ).resolves.toEqual(expect.objectContaining({ event: expect.objectContaining({ id: 500 }) }));
 
     // The loss-column write happens inside the same transaction as the
     // validation that rejects it, so the throw rolls the whole transaction
     // back; no release event is ever created.
     expect(tx.update).toHaveBeenCalledTimes(1);
-    expect(tx.insert).not.toHaveBeenCalled();
+    expect(tx.select).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -556,7 +566,7 @@ describe("updateReleaseEventItems — good_emergence dual-write", () => {
     expect(tx.delete).not.toHaveBeenCalled();
   });
 
-  it("rejects the edit with GOOD_EMERGENCE_UNDERFLOW when the decrease would drive good_emergence below zero", async () => {
+  it("clamps aggregate Released to zero when an event decrease would underflow", async () => {
     const tx = setupTx();
 
     mockSequence(tx.select, [
@@ -566,15 +576,92 @@ describe("updateReleaseEventItems — good_emergence dual-write", () => {
       [baseShipmentItemRow({ id: 101, good_emergence: 3 })], // numeric, but less than the decrease
     ]);
 
+    const [shipmentChain, inFlightChain] = mockSequence(tx.update, [undefined, undefined]);
+
+    await updateReleaseEventItems(INSTITUTION_ID, RELEASE_EVENT_ID, {
+      items: [{ shipment_item_id: 101, quantity: 5 }],
+    });
+
+    expect(shipmentChain.set).toHaveBeenCalledWith(expect.objectContaining({ good_emergence: 0 }));
+    expect(inFlightChain.set).toHaveBeenCalledWith(expect.objectContaining({ quantity: 5 }));
+  });
+
+  it("requires an exact confirmation before applying a clamped release edit", async () => {
+    const tx = setupTx();
+    mockSequence(tx.select, [
+      [releaseEventRow],
+      [{ id: 9, shipmentItemId: 101, quantity: 15 }],
+      [],
+      [baseShipmentItemRow({ id: 101, good_emergence: 3 })],
+    ]);
+
     await expect(
       updateReleaseEventItems(INSTITUTION_ID, RELEASE_EVENT_ID, {
         items: [{ shipment_item_id: 101, quantity: 5 }],
+        expected_items: [{ shipment_item_id: 101, quantity: 15 }],
+        expected_losses: [],
+        clamp_confirmations: [],
       }),
-    ).rejects.toThrow(RELEASE_ERRORS.GOOD_EMERGENCE_UNDERFLOW);
+    ).rejects.toThrow(RELEASE_ERRORS.CLAMP_CONFIRMATION_REQUIRED);
 
     expect(tx.update).not.toHaveBeenCalled();
-    expect(tx.insert).not.toHaveBeenCalled();
-    expect(tx.delete).not.toHaveBeenCalled();
+  });
+
+  it("accepts the exact current-state-bound confirmation for a clamped edit", async () => {
+    const tx = setupTx();
+    mockSequence(tx.select, [
+      [releaseEventRow],
+      [{ id: 9, shipmentItemId: 101, quantity: 15 }],
+      [],
+      [baseShipmentItemRow({ id: 101, good_emergence: 3 })],
+    ]);
+    const [shipmentChain] = mockSequence(tx.update, [undefined, undefined]);
+
+    await updateReleaseEventItems(INSTITUTION_ID, RELEASE_EVENT_ID, {
+      items: [{ shipment_item_id: 101, quantity: 5 }],
+      expected_items: [{ shipment_item_id: 101, quantity: 15 }],
+      expected_losses: [],
+      clamp_confirmations: [
+        {
+          shipment_item_id: 101,
+          good_emergence: 3,
+          number_received: 100,
+          emerged_in_transit: 0,
+          damaged_in_transit: 0,
+          diseased_in_transit: 0,
+          parasite: 0,
+          non_emergence: 0,
+          poor_emergence: 0,
+          previous_event_quantity: 15,
+          requested_event_quantity: 5,
+          maximum_released: 100,
+          resulting_good_emergence: 0,
+        },
+      ],
+    });
+
+    expect(shipmentChain.set).toHaveBeenCalledWith(expect.objectContaining({ good_emergence: 0 }));
+  });
+
+  it("rejects a stale release snapshot before locking shipment accounting rows", async () => {
+    const tx = setupTx();
+    mockSequence(tx.select, [
+      [releaseEventRow],
+      [{ id: 9, shipmentItemId: 101, quantity: 15 }],
+      [],
+    ]);
+
+    await expect(
+      updateReleaseEventItems(INSTITUTION_ID, RELEASE_EVENT_ID, {
+        items: [{ shipment_item_id: 101, quantity: 5 }],
+        expected_items: [{ shipment_item_id: 101, quantity: 14 }],
+        expected_losses: [],
+        clamp_confirmations: [],
+      }),
+    ).rejects.toThrow(RELEASE_ERRORS.STALE_RELEASE_STATE);
+
+    expect(tx.select).toHaveBeenCalledTimes(3);
+    expect(tx.update).not.toHaveBeenCalled();
   });
 
   it("combined increase + loss change on the same item: a single write carries both", async () => {
@@ -629,7 +716,7 @@ describe("updateReleaseEventItems — good_emergence dual-write", () => {
     );
   });
 
-  it("rejects a loss edit that satisfies the aggregate baseline but violates the actual in_flight floor", async () => {
+  it("does not impose an event-total floor on loss edits", async () => {
     const tx = setupTx();
 
     // This event's own in_flight quantity (10) is left unchanged, and the
@@ -643,30 +730,27 @@ describe("updateReleaseEventItems — good_emergence dual-write", () => {
       [{ id: 9, shipmentItemId: 101, quantity: 10 }],
       [],
       [baseShipmentItemRow({ id: 101, good_emergence: 10 })],
-      [{ shipmentItemId: 101, total: 40 }],
     ]);
+    const [shipmentChain] = mockSequence(tx.update, [undefined]);
+    mockSequence(tx.insert, [undefined]);
 
-    await expect(
-      updateReleaseEventItems(INSTITUTION_ID, RELEASE_EVENT_ID, {
-        items: [{ shipment_item_id: 101, quantity: 10 }],
-        losses: [
-          {
-            shipment_item_id: 101,
-            damaged_in_transit: 0,
-            diseased_in_transit: 0,
-            parasite: 0,
-            non_emergence: 0,
-            poor_emergence: 85,
-          },
-        ],
-      }),
-    ).rejects.toThrow(RELEASE_ERRORS.QUANTITY_EXCEEDS_REMAINING);
+    await updateReleaseEventItems(INSTITUTION_ID, RELEASE_EVENT_ID, {
+      items: [{ shipment_item_id: 101, quantity: 10 }],
+      losses: [
+        {
+          shipment_item_id: 101,
+          damaged_in_transit: 0,
+          diseased_in_transit: 0,
+          parasite: 0,
+          non_emergence: 0,
+          poor_emergence: 85,
+        },
+      ],
+    });
 
-    // All writes happen after both validations in this function, so a
-    // rejection here leaves no partial write behind.
-    expect(tx.update).not.toHaveBeenCalled();
-    expect(tx.insert).not.toHaveBeenCalled();
-    expect(tx.delete).not.toHaveBeenCalled();
+    expect(shipmentChain.set).toHaveBeenCalledWith(
+      expect.objectContaining({ poor_emergence: 85, good_emergence: 10 }),
+    );
   });
 });
 
@@ -683,6 +767,9 @@ describe("deleteReleaseEvent — good_emergence dual-write", () => {
       [
         {
           id: 101,
+          shipment_id: SHIPMENT_ID,
+          number_received: 100,
+          emerged_in_transit: 0,
           damaged_in_transit: 0,
           diseased_in_transit: 0,
           parasite: 0,
@@ -721,6 +808,9 @@ describe("deleteReleaseEvent — good_emergence dual-write", () => {
       [
         {
           id: 101,
+          shipment_id: SHIPMENT_ID,
+          number_received: 100,
+          emerged_in_transit: 0,
           damaged_in_transit: 0,
           diseased_in_transit: 0,
           parasite: 0,
@@ -730,6 +820,9 @@ describe("deleteReleaseEvent — good_emergence dual-write", () => {
         },
         {
           id: 102,
+          shipment_id: SHIPMENT_ID,
+          number_received: 100,
+          emerged_in_transit: 0,
           damaged_in_transit: 0,
           diseased_in_transit: 0,
           parasite: 0,
@@ -770,6 +863,9 @@ describe("deleteReleaseEvent — good_emergence dual-write", () => {
       [
         {
           id: 101,
+          shipment_id: SHIPMENT_ID,
+          number_received: 100,
+          emerged_in_transit: 0,
           damaged_in_transit: 2,
           diseased_in_transit: 0,
           parasite: 0,
@@ -809,6 +905,9 @@ describe("deleteReleaseEvent — good_emergence dual-write", () => {
       [
         {
           id: 201,
+          shipment_id: SHIPMENT_ID,
+          number_received: 100,
+          emerged_in_transit: 0,
           damaged_in_transit: 1,
           diseased_in_transit: 0,
           parasite: 0,
@@ -818,6 +917,9 @@ describe("deleteReleaseEvent — good_emergence dual-write", () => {
         },
         {
           id: 202,
+          shipment_id: SHIPMENT_ID,
+          number_received: 100,
+          emerged_in_transit: 0,
           damaged_in_transit: 0,
           diseased_in_transit: 0,
           parasite: 0,
@@ -861,6 +963,9 @@ describe("deleteReleaseEvent — good_emergence dual-write", () => {
       [
         {
           id: 101,
+          shipment_id: SHIPMENT_ID,
+          number_received: 100,
+          emerged_in_transit: 0,
           damaged_in_transit: 0,
           diseased_in_transit: 0,
           parasite: 0,
@@ -870,6 +975,9 @@ describe("deleteReleaseEvent — good_emergence dual-write", () => {
         },
         {
           id: 201,
+          shipment_id: SHIPMENT_ID,
+          number_received: 100,
+          emerged_in_transit: 0,
           damaged_in_transit: 1,
           diseased_in_transit: 0,
           parasite: 0,
@@ -907,6 +1015,9 @@ describe("deleteReleaseEvent — good_emergence dual-write", () => {
       [
         {
           id: 301,
+          shipment_id: SHIPMENT_ID,
+          number_received: 100,
+          emerged_in_transit: 0,
           damaged_in_transit: 1,
           diseased_in_transit: 0,
           parasite: 0,
@@ -948,7 +1059,7 @@ describe("deleteReleaseEvent — good_emergence dual-write", () => {
     expect(result).toEqual({ deleted: true });
   });
 
-  it("rejects with GOOD_EMERGENCE_UNDERFLOW when the rollback would drive good_emergence below zero", async () => {
+  it("clamps aggregate Released to zero when delete rollback would underflow", async () => {
     const tx = setupTx();
 
     mockSequence(tx.select, [
@@ -958,6 +1069,9 @@ describe("deleteReleaseEvent — good_emergence dual-write", () => {
       [
         {
           id: 101,
+          shipment_id: SHIPMENT_ID,
+          number_received: 100,
+          emerged_in_transit: 0,
           damaged_in_transit: 0,
           diseased_in_transit: 0,
           parasite: 0,
@@ -968,12 +1082,12 @@ describe("deleteReleaseEvent — good_emergence dual-write", () => {
       ],
     ]);
 
-    await expect(deleteReleaseEvent(INSTITUTION_ID, RELEASE_EVENT_ID)).rejects.toThrow(
-      RELEASE_ERRORS.GOOD_EMERGENCE_UNDERFLOW,
-    );
+    const [shipmentChain] = mockSequence(tx.update, [undefined]);
+    mockSequence(tx.delete, [[{ id: RELEASE_EVENT_ID }]]);
 
-    expect(tx.update).not.toHaveBeenCalled();
-    expect(tx.delete).not.toHaveBeenCalled();
+    await deleteReleaseEvent(INSTITUTION_ID, RELEASE_EVENT_ID);
+
+    expect(shipmentChain.set).toHaveBeenCalledWith(expect.objectContaining({ good_emergence: 0 }));
   });
 
   it("still enforces LOSS_TOTAL_UNDERFLOW independently of the good_emergence guard", async () => {
@@ -995,6 +1109,9 @@ describe("deleteReleaseEvent — good_emergence dual-write", () => {
       [
         {
           id: 201,
+          shipment_id: SHIPMENT_ID,
+          number_received: 100,
+          emerged_in_transit: 0,
           damaged_in_transit: 5,
           diseased_in_transit: 0,
           parasite: 0,
@@ -1130,7 +1247,7 @@ describe("updateInFlightQuantity — good_emergence dual-write", () => {
     expect(shipmentChain.set).toHaveBeenCalledWith(expect.objectContaining({ good_emergence: 20 }));
   });
 
-  it("rejects with GOOD_EMERGENCE_UNDERFLOW before updating in_flight", async () => {
+  it("clamps aggregate Released to zero when a lower-level update would underflow", async () => {
     const tx = setupTx();
 
     mockSequence(tx.select, [
@@ -1138,11 +1255,15 @@ describe("updateInFlightQuantity — good_emergence dual-write", () => {
       [baseShipmentItemRow({ id: 101, good_emergence: 2 })], // numeric, but too low for a -4 delta
     ]);
 
-    await expect(updateInFlightQuantity(INSTITUTION_ID, 9, { quantity: 5 })).rejects.toThrow(
-      RELEASE_ERRORS.GOOD_EMERGENCE_UNDERFLOW,
-    );
+    const inFlightChain = createChainable([
+      { id: 9, releaseEventId: RELEASE_EVENT_ID, shipmentItemId: 101, quantity: 5 },
+    ]);
+    const shipmentChain = createChainable(undefined);
+    tx.update.mockReturnValueOnce(inFlightChain).mockReturnValueOnce(shipmentChain);
 
-    expect(tx.update).not.toHaveBeenCalled();
+    await updateInFlightQuantity(INSTITUTION_ID, 9, { quantity: 5 });
+
+    expect(shipmentChain.set).toHaveBeenCalledWith(expect.objectContaining({ good_emergence: 0 }));
   });
 
   it("rejects with GOOD_EMERGENCE_UNTRACKED before updating in_flight, when good_emergence is NULL", async () => {
@@ -1189,7 +1310,7 @@ describe("deleteInFlightRow — good_emergence dual-write", () => {
 
     const [existingChain] = mockSequence(tx.select, [
       [{ id: 9, shipmentItemId: 101, quantity: 6 }],
-      [{ id: 101, good_emergence: 10 }],
+      [baseShipmentItemRow({ id: 101, good_emergence: 10 })],
     ]);
     mockSequence(tx.delete, [[{ id: 9 }]]);
     mockSequence(tx.update, [undefined]);
@@ -1207,7 +1328,7 @@ describe("deleteInFlightRow — good_emergence dual-write", () => {
 
     mockSequence(tx.select, [
       [{ id: 9, shipmentItemId: 101, quantity: 6 }],
-      [{ id: 101, good_emergence: 10 }],
+      [baseShipmentItemRow({ id: 101, good_emergence: 10 })],
     ]);
     const [deleteChain] = mockSequence(tx.delete, [[{ id: 9 }]]);
     const [shipmentChain] = mockSequence(tx.update, [undefined]);
@@ -1218,20 +1339,20 @@ describe("deleteInFlightRow — good_emergence dual-write", () => {
     expect(shipmentChain.set).toHaveBeenCalledWith(expect.objectContaining({ good_emergence: 4 }));
   });
 
-  it("rejects with GOOD_EMERGENCE_UNDERFLOW before deleting the in_flight row", async () => {
+  it("clamps aggregate Released to zero when a lower-level delete would underflow", async () => {
     const tx = setupTx();
 
     mockSequence(tx.select, [
       [{ id: 9, shipmentItemId: 101, quantity: 6 }],
-      [{ id: 101, good_emergence: 2 }], // numeric, but too low for a -6 delta
+      [baseShipmentItemRow({ id: 101, good_emergence: 2 })],
     ]);
 
-    await expect(deleteInFlightRow(INSTITUTION_ID, 9)).rejects.toThrow(
-      RELEASE_ERRORS.GOOD_EMERGENCE_UNDERFLOW,
-    );
+    mockSequence(tx.delete, [[{ id: 9 }]]);
+    const [shipmentChain] = mockSequence(tx.update, [undefined]);
 
-    expect(tx.delete).not.toHaveBeenCalled();
-    expect(tx.update).not.toHaveBeenCalled();
+    await deleteInFlightRow(INSTITUTION_ID, 9);
+
+    expect(shipmentChain.set).toHaveBeenCalledWith(expect.objectContaining({ good_emergence: 0 }));
   });
 
   it("rejects with GOOD_EMERGENCE_UNTRACKED before deleting the in_flight row, when good_emergence is NULL", async () => {

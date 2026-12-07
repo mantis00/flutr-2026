@@ -104,8 +104,8 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
       return conflict("Released cannot exceed number received minus total losses");
     }
 
-    if (error instanceof Error && error.message === SHIPMENT_ERRORS.INVALID_INVENTORY_REDUCTION) {
-      return conflict("Cannot reduce shipment quantities below already released butterflies");
+    if (error instanceof Error && error.message === SHIPMENT_ERRORS.STALE_GOOD_EMERGENCE) {
+      return conflict("Released changed after this shipment was loaded. Reload and try again.");
     }
 
     if (error instanceof Error && error.message === SHIPMENT_ERRORS.SHIPMENT_ITEM_NOT_FOUND) {

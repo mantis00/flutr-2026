@@ -33,17 +33,22 @@ function makePatchRequest(id: string, body: Record<string, unknown>, slug?: stri
   return new NextRequest(`http://localhost/api/tenant/in-flight/${id}`, {
     method: "PATCH",
     headers,
-    body: JSON.stringify(body),
+    body: JSON.stringify({
+      expected_quantity: 5,
+      expected_good_emergence: 5,
+      ...body,
+    }),
   });
 }
 
 function makeDeleteRequest(id: string, slug?: string) {
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = { "content-type": "application/json" };
   if (slug) headers["x-tenant-slug"] = slug;
 
   return new NextRequest(`http://localhost/api/tenant/in-flight/${id}`, {
     method: "DELETE",
     headers,
+    body: JSON.stringify({ expected_quantity: 5, expected_good_emergence: 5 }),
   });
 }
 
@@ -174,6 +179,8 @@ describe("Tenant In-Flight API", () => {
         slug: SLUG,
         inFlightId: 10,
         quantity: 6,
+        expected_quantity: 5,
+        expected_good_emergence: 5,
       });
     });
   });
@@ -234,6 +241,8 @@ describe("Tenant In-Flight API", () => {
       expect(mockDeleteTenantInFlight).toHaveBeenCalledWith({
         slug: SLUG,
         inFlightId: 10,
+        expected_quantity: 5,
+        expected_good_emergence: 5,
       });
     });
   });

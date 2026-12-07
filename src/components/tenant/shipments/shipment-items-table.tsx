@@ -78,6 +78,9 @@ interface ShipmentItemsTableProps {
   editing: boolean;
   /** Called when editing mode is on and the user changes a metric. */
   onMetricChange?: (itemId: number, field: MetricKey, value: number) => void;
+  releasedInputs?: Record<number, string>;
+  releasedErrors?: Record<number, string | undefined>;
+  onReleasedChange?: (itemId: number, value: string) => void;
   /** Called when editing mode is on and the user wants to remove an item. */
   onRemoveItem?: (itemId: number) => void;
 }
@@ -116,6 +119,9 @@ export function ShipmentItemsTable({
   items,
   editing,
   onMetricChange,
+  releasedInputs = {},
+  releasedErrors = {},
+  onReleasedChange,
   onRemoveItem,
 }: ShipmentItemsTableProps) {
   const adapted = useMemo<ItemSpeciesItem[]>(
@@ -250,6 +256,26 @@ export function ShipmentItemsTable({
 
                   {editing ? (
                     <div className="grid grid-cols-[repeat(auto-fill,minmax(8.5rem,1fr))] gap-3">
+                      <div className="space-y-1">
+                        <div className="text-xs font-medium">Released</div>
+                        {item.id > 0 && item.goodEmergence !== null ? (
+                          <ReleasedStepper
+                            value={releasedInputs[item.id] ?? String(item.goodEmergence)}
+                            maximum={Math.max(
+                              0,
+                              item.numberReceived -
+                                LOSS_FIELDS.reduce((total, field) => total + item[field], 0),
+                            )}
+                            error={releasedErrors[item.id]}
+                            ariaLabel={`Released for ${item.commonName}`}
+                            onChange={(next) => onReleasedChange?.(item.id, next)}
+                          />
+                        ) : (
+                          <div className="text-muted-foreground h-7 text-sm leading-7">
+                            {formatReleasedQuantity(item.goodEmergence)}
+                          </div>
+                        )}
+                      </div>
                       {METRIC_COLUMNS.map((col) => (
                         <div key={col.key} className="space-y-1">
                           <div className="text-xs font-medium">{col.short}</div>
@@ -311,6 +337,70 @@ export function ShipmentItemsTable({
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+    </div>
+  );
+}
+
+interface ReleasedStepperProps {
+  value: string;
+  maximum: number;
+  error?: string;
+  ariaLabel: string;
+  onChange: (value: string) => void;
+}
+
+function ReleasedStepper({ value, maximum, error, ariaLabel, onChange }: ReleasedStepperProps) {
+  const hintId = useId();
+  const errorId = useId();
+  const parsed = /^\d+$/.test(value) ? Number(value) : null;
+
+  return (
+    <div>
+      <div className="inline-flex items-center gap-1">
+        <Button
+          type="button"
+          size="icon"
+          variant="outline"
+          className="size-7"
+          aria-label={`Increase ${ariaLabel}`}
+          disabled={parsed !== null && parsed >= maximum}
+          onClick={() => onChange(String(Math.min(maximum, (parsed ?? 0) + 1)))}
+        >
+          <Plus className="size-3" />
+        </Button>
+        <Input
+          type="number"
+          inputMode="numeric"
+          min={0}
+          max={maximum}
+          step={1}
+          value={value}
+          aria-label={ariaLabel}
+          aria-invalid={!!error}
+          aria-describedby={`${hintId}${error ? ` ${errorId}` : ""}`}
+          className="h-7 w-14 px-1 text-center text-sm"
+          onChange={(event) => onChange(event.target.value)}
+        />
+        <span id={hintId} className="sr-only">
+          Allowed range 0 to {maximum}.
+        </span>
+        <Button
+          type="button"
+          size="icon"
+          variant="outline"
+          className="size-7"
+          aria-label={`Decrease ${ariaLabel}`}
+          disabled={parsed === 0}
+          onClick={() => onChange(String(Math.max(0, (parsed ?? 0) - 1)))}
+        >
+          <Minus className="size-3" />
+        </Button>
+      </div>
+      {error && (
+        <p id={errorId} className="text-destructive mt-1 text-xs">
+          {error}
+        </p>
+      )}
     </div>
   );
 }

@@ -40,11 +40,9 @@ export type ShipmentItemRow = {
   poorEmergence: number;
   /**
    * Event-level actual in-flight total (sum of real `in_flight` rows).
-   * Retained for the physical-inventory guards that must track real
-   * releases regardless of accounting state: the force-edit metric caps and
-   * the "cannot remove: already released" delete guard. NOT used for
-   * Remaining/completion display or release-capacity caps — see
-   * `goodEmergence` for those.
+   * Retained for event history and the referential "cannot remove: already
+   * released" delete guard. It is not an accounting reserve for shipment
+   * editing, Remaining/completion, or release capacity.
    */
   inFlightQuantity: number;
   /**
@@ -137,14 +135,13 @@ export function formatReleasedQuantity(value: number | null): string {
 }
 
 /**
- * Quantity shipment editing must reserve before Received/loss controls can
- * allocate the rest. Aggregate Released and event-backed physical inventory
- * are independent safeguards, so the stricter current value wins.
+ * Quantity shipment editing reserves the authoritative aggregate Released.
+ * Event history is supplementary and may intentionally diverge.
  */
 export function computeItemEditReserve(
   item: Pick<ShipmentItemRow, "goodEmergence" | "inFlightQuantity">,
 ): number {
-  return Math.max(item.inFlightQuantity, item.goodEmergence ?? 0);
+  return item.goodEmergence ?? 0;
 }
 
 /**
