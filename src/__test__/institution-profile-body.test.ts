@@ -104,4 +104,28 @@ describe("buildProfileUpdateBody", () => {
       volunteer_url: null,
     });
   });
+
+  it("maps every social handle that has a value into the links map", () => {
+    const body = buildProfileUpdateBody(
+      {
+        ...values,
+        social_instagram: "flutr.ig",
+        social_facebook: "flutr.fb",
+        social_linkedin: "flutr-li",
+        social_youtube: "@flutr",
+      },
+      { social_youtube: true },
+      platform,
+    );
+
+    expect(body).toEqual({
+      social_links: {
+        twitter: "flutr",
+        instagram: "flutr.ig",
+        facebook: "flutr.fb",
+        linkedin: "flutr-li",
+        youtube: "@flutr",
+      },
+    });
+  });
 });
