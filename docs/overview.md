@@ -79,7 +79,12 @@ PostgreSQL 17 managed via Drizzle ORM:
 
 Shipment Force Edit permits strict numeric corrections to tracked `good_emergence` values. Historical
 `NULL` (Unknown) remains read-only. Historical import/export maps blank Released cells to/from
-`NULL` and numeric cells directly, including tracked zero.
+`NULL` and numeric cells directly, including tracked zero. Persisted item updates and deletions
+include the complete original accounting snapshot; the transaction locks the update/delete union
+in ID order, compares every snapshot and checks release references before any write, and rejects
+stale edits/deletions atomically. Items referenced by release quantities or release-associated
+losses cannot be removed. On a conflict, the UI loads current values and requires the user to
+review and save again rather than retrying silently.
 
 ### Key Relationships
 

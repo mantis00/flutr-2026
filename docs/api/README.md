@@ -314,10 +314,67 @@ good_emergence`, clamped at 0. A `null` `goodEmergence` means Released is unknow
 not zero; it displays as Unknown and forces that item's Remaining to 0/complete.
 If any shipment item is unknown, the shipment-level Released summary is also
 Unknown. Shipment Force Edit may submit a numeric `good_emergence` correction for
-a tracked row only. The same update row must include `expected_good_emergence`;
-the transaction locks all touched rows in ID order and returns `409 CONFLICT` if
-the expected value is stale. `NULL` is never accepted for either field and a
-historical Unknown row cannot transition to numeric through this endpoint.
+a tracked row only. Every persisted `update_items` row, whether or not it changes
+Released, must include a complete original `expected_item` snapshot:
+
+```json
+{
+  "id": 17,
+  "number_received": 25,
+  "emerged_in_transit": 1,
+  "damaged_in_transit": 2,
+  "diseased_in_transit": 0,
+  "parasite": 0,
+  "non_emergence": 1,
+  "poor_emergence": 1,
+  "good_emergence": 18,
+  "expected_item": {
+    "number_received": 24,
+    "emerged_in_transit": 1,
+    "damaged_in_transit": 2,
+    "diseased_in_transit": 0,
+    "parasite": 0,
+    "non_emergence": 1,
+    "poor_emergence": 1,
+    "good_emergence": 17
+  }
+}
+```
+
+Persisted deletions use the same snapshot contract rather than an ID-only request:
+
+```json
+{
+  "delete_items": [
+    {
+      "id": 17,
+      "expected_item": {
+        "number_received": 24,
+        "emerged_in_transit": 1,
+        "damaged_in_transit": 2,
+        "diseased_in_transit": 0,
+        "parasite": 0,
+        "non_emergence": 1,
+        "poor_emergence": 1,
+        "good_emergence": 17
+      }
+    }
+  ]
+}
+```
+
+Legacy ID-only deletions are invalid. Update and deletion IDs must be unique, and
+the same ID cannot appear in both collections. The transaction locks the unique
+update/delete union in ID order and NULL-safely compares all eight expected
+accounting values before any header or item write. Any mismatch returns
+`409 CONFLICT`; the whole transaction writes nothing. Omitting `good_emergence`
+from an update preserves the locked aggregate after its snapshot matches. A new
+manual Released value must be numeric, and a historical Unknown row cannot
+transition to numeric through this endpoint. Deletion is rejected with an
+actionable `409 CONFLICT` if either `in_flight` or `release_event_losses` references
+the item; database foreign keys remain the final safeguard. The client handles a
+409 by refetching current values, resetting stale drafts, and requiring a new
+explicit save; it never automatically retries the mutation.
 
 ### DELETE /api/tenant/shipments/[id]
 
@@ -346,7 +403,10 @@ stale-safe confirmation bound to the current aggregate, Received, every loss,
 the previous/requested event quantities, maximum, and result. Event quantities
 themselves are not clamped and may intentionally diverge from the aggregate.
 `NULL` rows still reject release-quantity changes, while loss-only corrections
-remain supported.
+remain supported. Release edit/delete clients use the same controlled 409 recovery:
+pending confirmation state is closed, authoritative release and shipment snapshots
+are refetched, drafts are reset, and a persistent explanation tells the user to
+review before saving again.
 
 ### Historical shipment import/export contract
 
