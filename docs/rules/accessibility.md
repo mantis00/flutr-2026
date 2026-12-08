@@ -20,6 +20,12 @@ Flutr must meet **WCAG 2.1 AA** compliance for all interfaces (public and admin)
 - Use `aria-expanded`, `aria-controls`, `aria-haspopup` for interactive widgets
 - Never use `aria-hidden="true"` on focusable elements
 
+## Dialogs
+
+- `DialogContent` and `AlertDialogContent` return focus to whatever opened the dialog when it closes (`useDialogFocusRestore`), including dialogs opened from state with no `DialogTrigger`. For a dropdown menu item, focus returns to the menu's button.
+- Pass your own `onOpenAutoFocus` / `onCloseAutoFocus` to the content as usual; they run first. Call `event.preventDefault()` in `onCloseAutoFocus` and focus something yourself when the opener is no longer the right place, as the shipment force-edit prompt does ("Continue" lands on "Add butterflies").
+- When the dialog's action removes its opener (a deleted row), focus falls back to the page. Move it yourself if there is a sensible next control.
+
 ## Testing
 
 - Test with keyboard-only navigation
