@@ -125,3 +125,41 @@ describe("live public site", () => {
     expect(authMock).not.toHaveBeenCalled();
   });
 });
+
+describe("institution colour variables", () => {
+  function wrapperStyle(node: unknown): Record<string, string> | undefined {
+    // InstitutionDataProvider > div[style]
+    const provider = node as { props: { children: { props: { style?: Record<string, string> } } } };
+    return provider.props.children.props.style;
+  }
+
+  it("emits the brand as light-mode text and the foreground for dark mode (#1d4ed8)", async () => {
+    getInstitutionMock.mockResolvedValue(profile(true));
+    expect(wrapperStyle(await render())).toEqual({
+      "--primary": "#1d4ed8",
+      "--primary-foreground": "#ffffff",
+      "--primary-text": "#1d4ed8",
+      "--primary-text-dark": "var(--foreground)",
+    });
+  });
+
+  it("emits the brand as dark-mode text only, for a light colour (#ffff00)", async () => {
+    getInstitutionMock.mockResolvedValue({ ...profile(true), theme_colors: ["#ffff00"] });
+    expect(wrapperStyle(await render())).toEqual({
+      "--primary": "#ffff00",
+      "--primary-foreground": "#000000",
+      "--primary-text": "var(--foreground)",
+      "--primary-text-dark": "#ffff00",
+    });
+  });
+
+  it("emits no colour variables without a theme colour", async () => {
+    getInstitutionMock.mockResolvedValue({ ...profile(true), theme_colors: null });
+    expect(wrapperStyle(await render())).toBeUndefined();
+  });
+
+  it("emits no colour variables when the profile is withheld", async () => {
+    getInstitutionMock.mockResolvedValue(profile(false));
+    expect(wrapperStyle(await render())).toBeUndefined();
+  });
+});

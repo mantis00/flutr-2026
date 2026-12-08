@@ -58,9 +58,11 @@ export function TopNav({ links, className }: TopNavProps) {
                 href={href}
                 className={cn(
                   "rounded-md px-3 py-2 text-base font-medium transition-colors",
-                  "hover:text-primary hover:font-bold",
+                  "hover:text-primary-text dark:hover:text-primary-text-dark hover:font-bold",
                   "focus-visible:ring-ring/50 focus-visible:ring-2 focus-visible:outline-none",
-                  isActive ? "text-primary font-bold" : "text-muted-foreground",
+                  isActive
+                    ? "text-primary-text dark:text-primary-text-dark font-bold"
+                    : "text-muted-foreground",
                 )}
                 aria-current={isActive ? "page" : undefined}
               >

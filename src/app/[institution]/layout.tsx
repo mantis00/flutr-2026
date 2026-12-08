@@ -3,7 +3,7 @@ import { auth } from "@/auth";
 import { canCrossTenant, requireUser } from "@/lib/authz";
 import { getInstitutionBySlug } from "@/lib/queries/institution";
 import { InstitutionDataProvider } from "@/components/providers/institution-provider";
-import { readableForeground } from "@/lib/theme-color";
+import { institutionAccentText, readableForeground } from "@/lib/theme-color";
 import type { PublicInstitution } from "@/types/institution";
 
 interface InstitutionLayoutProps {
@@ -42,6 +42,9 @@ export default async function InstitutionLayout({ children, params }: Institutio
 
   const primaryColor = institution?.theme_colors?.[0];
   const primaryForeground = primaryColor ? readableForeground(primaryColor) : null;
+  // The brand colour as text only where it stays legible in that mode; otherwise the normal
+  // foreground. `var(--foreground)` resolves on this div, which inherits the current mode's value.
+  const accentText = primaryColor ? institutionAccentText(primaryColor) : null;
 
   return (
     <InstitutionDataProvider institution={institution}>
@@ -51,6 +54,8 @@ export default async function InstitutionLayout({ children, params }: Institutio
             ? ({
                 "--primary": primaryColor,
                 ...(primaryForeground ? { "--primary-foreground": primaryForeground } : {}),
+                "--primary-text": accentText?.light ?? "var(--foreground)",
+                "--primary-text-dark": accentText?.dark ?? "var(--foreground)",
               } as React.CSSProperties)
             : undefined
         }
