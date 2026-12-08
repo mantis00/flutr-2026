@@ -20,6 +20,12 @@ Flutr must meet **WCAG 2.1 AA** compliance for all interfaces (public and admin)
 - Use `aria-expanded`, `aria-controls`, `aria-haspopup` for interactive widgets
 - Never use `aria-hidden="true"` on focusable elements
 
+## Dialogs
+
+- `DialogContent` and `AlertDialogContent` return focus to whatever opened the dialog when it closes (`useDialogFocusRestore`), including dialogs opened from state with no `DialogTrigger`. For a dropdown menu item, focus returns to the menu's button.
+- Pass your own `onOpenAutoFocus` / `onCloseAutoFocus` to the content as usual; they run first. Call `event.preventDefault()` in `onCloseAutoFocus` and focus something yourself when the opener is no longer the right place, as the shipment force-edit prompt does ("Continue" lands on "Add butterflies").
+- When the dialog's action removes its opener (a deleted row), focus falls back to the page. Move it yourself if there is a sensible next control.
+
 ## Testing
 
 - Test with keyboard-only navigation
@@ -30,7 +36,8 @@ Flutr must meet **WCAG 2.1 AA** compliance for all interfaces (public and admin)
 
 Scan reports are kept locally in `/accessibility/` (git-ignored, not in the repo). These findings recur on every scan and are intentional — verify before "fixing" one:
 
-- **`aria_hidden_nontabbable`** — Radix marks the page behind an open dialog `aria-hidden` while its focus scope traps focus, so the flagged controls are unreachable. Also covers `react-focus-guards`' own `tabindex="0"` spans. Scan with no dialog open to avoid it.
+- **`aria_hidden_nontabbable`** (axe: **`aria-hidden-focus`**) — Radix marks the page behind an open dialog, dropdown menu or select `aria-hidden` while its focus scope traps focus, so the flagged controls are unreachable (measured: with the news row menu, gallery sort and mobile "More options" menu open, Tab and Shift+Tab stay on the popup). Also covers `react-focus-guards`' own `tabindex="0"` spans. Scan with no popup open to avoid it. Do not switch a menu to `modal={false}` just to quiet the scanner: that changes how it behaves.
+- **Recharts tooltip wrapper** — a `tabindex="-1"` div (so Escape can dismiss the tooltip), `pointer-events: none` and hidden until hover. Inside the statistics treemap's `aria-hidden` area it is never reached by Tab or a click, and axe accepts `tabindex="-1"`.
 - **`aria_role_redundant` on `<ul role="list">`** — Tailwind preflight strips `list-style`, which makes WebKit drop list semantics. The role stays.
 - **`input_label_visible`** — icon-only buttons named by `aria-label`, and inputs whose `<label>` is `sr-only`. Both are deliberate.
 - **`style_focus_visible` / `widget_tabbable_single` / `element_tabbable_role_valid` on Radix roots** — `RovingFocusGroup` keeps `tabindex="0"` on its container until it forwards focus to an item, so the DOM momentarily shows two tab stops where there is one. Do **not** "fix" it with `rovingFocus={false}`: a `type="single"` `ToggleGroupItem` is `role="radio"`, and without roving focus every radio becomes its own tab stop and the arrow keys stop working.

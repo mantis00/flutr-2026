@@ -17,7 +17,8 @@ export function contrastRatio(a: number, b: number): number {
   return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
 }
 
-const DARK_FOREGROUND = "#111111";
+// Pure black, so the better of black and white always reaches at least 4.58:1.
+const DARK_FOREGROUND = "#000000";
 const DARK_LUMINANCE = relativeLuminance(DARK_FOREGROUND)!;
 
 /**
@@ -46,4 +47,41 @@ export function readableAccentOnDark(hex: string): string {
   const luminance = relativeLuminance(hex);
   if (luminance === null) return "#ffffff";
   return contrastRatio(luminance, 0) >= 3 ? hex : "#ffffff";
+}
+
+/**
+ * `hex` if it reaches `minRatio` against every surface, otherwise `null` so the caller can fall
+ * back to the regular foreground.
+ */
+export function accentTextColor(
+  hex: string,
+  surfaces: readonly string[],
+  minRatio = 4.5,
+): string | null {
+  const color = relativeLuminance(hex);
+  if (color === null) return null;
+  for (const surface of surfaces) {
+    const background = relativeLuminance(surface);
+    if (background === null || contrastRatio(color, background) < minRatio) return null;
+  }
+  return hex;
+}
+
+// Backgrounds that institution accent text is drawn on, as rendered from the globals.css tokens.
+// Keep in sync with globals.css: achromatic oklch(L 0 0) renders at relative luminance L³, so
+// --background oklch(1) / oklch(0.185) → #ffffff / #131313, --card oklch(0.23) → #1d1d1d, and
+// `bg-muted/50` over --background → #fafafa / #1e1e1e.
+const LIGHT_TEXT_SURFACES = ["#ffffff", "#fafafa"] as const;
+const DARK_TEXT_SURFACES = ["#131313", "#1d1d1d", "#1e1e1e"] as const;
+
+/**
+ * Institution colour to use as normal-size text (`text-primary-text dark:text-primary-text-dark`)
+ * in each mode, or `null` where it would fall below 4.5:1 on any of those surfaces (the caller then
+ * uses the regular foreground).
+ */
+export function institutionAccentText(hex: string): { light: string | null; dark: string | null } {
+  return {
+    light: accentTextColor(hex, LIGHT_TEXT_SURFACES),
+    dark: accentTextColor(hex, DARK_TEXT_SURFACES),
+  };
 }

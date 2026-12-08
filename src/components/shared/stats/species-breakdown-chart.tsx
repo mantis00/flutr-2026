@@ -1,6 +1,7 @@
 "use client";
 
-import { useState } from "react";
+import { useState, type MouseEvent } from "react";
+import { useRouter } from "next/navigation";
 import { Treemap, ResponsiveContainer, Tooltip } from "recharts";
 import { Info, Maximize2 } from "lucide-react";
 
@@ -119,6 +120,19 @@ function TreemapTooltip({
 
 export function SpeciesBreakdownChart({ data, slug }: SpeciesBreakdownChartProps) {
   const [infoOpen, setInfoOpen] = useState(false);
+  const router = useRouter();
+  const interactiveViewHref = `/${slug}/stats/species`;
+
+  // Pointer shortcut only: keyboard and assistive-tech users take the "Explore interactive view"
+  // link below, which goes to the same page. Modified and middle clicks open a new tab, as a link
+  // would.
+  function openInteractiveView(event: MouseEvent<HTMLDivElement>) {
+    if (event.button === 1 || event.metaKey || event.ctrlKey) {
+      window.open(interactiveViewHref, "_blank", "noopener");
+    } else if (event.button === 0) {
+      router.push(interactiveViewHref);
+    }
+  }
 
   return (
     <section aria-labelledby="treemap-heading">
@@ -150,14 +164,19 @@ export function SpeciesBreakdownChart({ data, slug }: SpeciesBreakdownChartProps
       </Dialog>
       <Card className="min-w-0">
         <CardContent className="space-y-3 pt-4">
-          <Link
-            href={`/${slug}/stats/species`}
-            aria-label="Species distribution by quantity in flight — open the interactive treemap"
-            className="group focus-visible:ring-ring relative block h-[320px] w-full cursor-pointer overflow-hidden rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-offset-2 sm:h-[400px]"
+          {/*
+            Not a link: its visible text, the cell labels, can't be one accessible name (WCAG
+            2.5.3). Recharts' tooltip wrapper is tabIndex={-1}, pointer-events: none and never
+            focused, so hiding the chart is safe. The link below is the accessible route.
+          */}
+          <div
+            aria-hidden="true"
+            onClick={openInteractiveView}
+            onAuxClick={openInteractiveView}
+            onMouseEnter={() => router.prefetch(interactiveViewHref)}
+            className="group relative block h-[320px] w-full cursor-pointer overflow-hidden rounded-lg sm:h-[400px]"
           >
-            {/* The cell labels are the link's visible text, so an aria-label could never
-                contain them (WCAG 2.5.3); the data itself lives on the linked page. */}
-            <div aria-hidden="true" className="size-full">
+            <div className="size-full">
               <ResponsiveContainer width="100%" height="100%">
                 <Treemap
                   data={data}
@@ -172,9 +191,9 @@ export function SpeciesBreakdownChart({ data, slug }: SpeciesBreakdownChartProps
                 </Treemap>
               </ResponsiveContainer>
             </div>
-          </Link>
+          </div>
           <Link
-            href={`/${slug}/stats/species`}
+            href={interactiveViewHref}
             className="text-muted-foreground hover:text-foreground focus-visible:ring-ring flex items-center justify-center gap-2 rounded-md py-1.5 text-sm font-medium transition-colors focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:outline-none"
           >
             <Maximize2 className="size-4" aria-hidden="true" />

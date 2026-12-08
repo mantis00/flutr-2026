@@ -22,7 +22,7 @@ interface MobileNavProps {
 
 const navItemClass = cn(
   "flex flex-col items-center gap-1 rounded-md px-3 py-2 text-xs font-medium transition-colors",
-  "hover:text-primary hover:font-bold",
+  "hover:text-primary-text dark:hover:text-primary-text-dark hover:font-bold",
   "focus-visible:ring-ring/50 focus-visible:ring-2 focus-visible:outline-none",
 );
 
@@ -50,7 +50,9 @@ export function MobileNav({ links, menuLinks, className }: MobileNavProps) {
               className={cn(
                 navItemClass,
                 "flex-1",
-                isActive ? "text-primary font-bold" : "text-muted-foreground",
+                isActive
+                  ? "text-primary-text dark:text-primary-text-dark font-bold"
+                  : "text-muted-foreground",
               )}
               aria-current={isActive ? "page" : undefined}
             >
@@ -62,7 +64,7 @@ export function MobileNav({ links, menuLinks, className }: MobileNavProps) {
 
         <DropdownMenu>
           <DropdownMenuTrigger
-            className="text-muted-foreground hover:text-primary focus-visible:ring-ring/50 flex items-center justify-center rounded-md px-3 py-3 transition-colors focus-visible:ring-2 focus-visible:outline-none"
+            className="text-muted-foreground hover:text-primary-text dark:hover:text-primary-text-dark focus-visible:ring-ring/50 flex items-center justify-center rounded-md px-3 py-3 transition-colors focus-visible:ring-2 focus-visible:outline-none"
             aria-label="More options"
           >
             <EllipsisVertical className="size-6" aria-hidden="true" />

@@ -56,7 +56,10 @@ export function GuidesPasswordGate() {
 
           <p className="text-muted-foreground mt-4 text-sm">
             Have an account?{" "}
-            <Link href={ROUTES.login} className="text-primary underline">
+            <Link
+              href={ROUTES.login}
+              className="text-primary-text dark:text-primary-text-dark underline"
+            >
               Sign in instead
             </Link>
             .

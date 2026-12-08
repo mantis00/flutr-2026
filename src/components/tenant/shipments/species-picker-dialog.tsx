@@ -106,7 +106,7 @@ export function SpeciesPickerDialog({
   // re-derives the current order from `visibleResults` at event time.
   const optionRefs = useRef(new Map<number, HTMLButtonElement>());
 
-  const handleListboxKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+  const handleListboxKeyDown = (event: React.KeyboardEvent<HTMLUListElement>) => {
     const order = search.visibleResults
       .map((opt) => optionRefs.current.get(opt.id))
       .filter((node): node is HTMLButtonElement => node !== undefined);
@@ -156,97 +156,104 @@ export function SpeciesPickerDialog({
           onReset={search.resetAll}
         />
 
-        <div
-          role="listbox"
-          aria-multiselectable="true"
-          aria-label="Butterfly species"
-          className="min-h-0 flex-1 overflow-y-auto rounded-md border"
-          onKeyDown={handleListboxKeyDown}
-        >
+        {/*
+          The listbox owns only its options: the <li> wrappers are presentational, and
+          "Load more" and the empty state sit outside it (a listbox may contain only
+          options or groups).
+        */}
+        <div className="min-h-0 flex-1 overflow-y-auto rounded-md border">
           {search.visibleResults.length === 0 ? (
             <p className="text-muted-foreground p-6 text-center text-sm">No species match.</p>
           ) : (
-            <ul className="divide-y">
-              {search.visibleResults.map((option) => {
-                const isExcluded = excludeSet.has(option.id);
-                const isSelected = selectedIds.has(option.id);
-                return (
-                  <li key={option.id}>
-                    <button
-                      ref={(node) => {
-                        if (node) optionRefs.current.set(option.id, node);
-                        else optionRefs.current.delete(option.id);
-                      }}
-                      type="button"
-                      role="option"
-                      aria-selected={isSelected}
-                      aria-disabled={isExcluded}
-                      disabled={isExcluded}
-                      onClick={() => toggle(option.id)}
-                      className={cn(
-                        "flex w-full items-center gap-3 px-3 py-2 text-left transition-colors",
-                        "focus-visible:ring-ring focus-visible:ring-2 focus-visible:outline-none focus-visible:ring-inset",
-                        isExcluded
-                          ? "text-muted-foreground cursor-not-allowed opacity-60"
-                          : isSelected
-                            ? "bg-primary/10 hover:bg-primary/15"
-                            : "hover:bg-accent",
-                      )}
-                    >
-                      {/*
+            <>
+              <ul
+                role="listbox"
+                aria-multiselectable="true"
+                aria-label="Butterfly species"
+                className="divide-y"
+                onKeyDown={handleListboxKeyDown}
+              >
+                {search.visibleResults.map((option) => {
+                  const isExcluded = excludeSet.has(option.id);
+                  const isSelected = selectedIds.has(option.id);
+                  return (
+                    <li key={option.id} role="presentation">
+                      <button
+                        ref={(node) => {
+                          if (node) optionRefs.current.set(option.id, node);
+                          else optionRefs.current.delete(option.id);
+                        }}
+                        type="button"
+                        role="option"
+                        aria-selected={isSelected}
+                        aria-disabled={isExcluded}
+                        disabled={isExcluded}
+                        onClick={() => toggle(option.id)}
+                        className={cn(
+                          "flex w-full items-center gap-3 px-3 py-2 text-left transition-colors",
+                          "focus-visible:ring-ring focus-visible:ring-2 focus-visible:outline-none focus-visible:ring-inset",
+                          isExcluded
+                            ? "text-muted-foreground cursor-not-allowed opacity-60"
+                            : isSelected
+                              ? "bg-primary/10 hover:bg-primary/15"
+                              : "hover:bg-accent",
+                        )}
+                      >
+                        {/*
                         Visual checkbox stand-in. Cannot use the real Radix
                         <Checkbox> here because it renders as a <button> and
                         HTML disallows nested buttons (the row itself is the
                         button). The row's `aria-selected` already conveys
                         state to assistive tech, so this div is hidden.
                       */}
-                      <div
-                        aria-hidden="true"
-                        className={cn(
-                          "border-input flex size-4 shrink-0 items-center justify-center rounded-[4px] border shadow-xs transition-colors",
-                          (isSelected || isExcluded) &&
-                            "bg-primary border-primary text-primary-foreground",
-                        )}
-                      >
-                        {(isSelected || isExcluded) && <Check className="size-3" />}
-                      </div>
-                      <div className="bg-muted relative size-16 shrink-0 overflow-hidden rounded">
-                        {option.images[0] ? (
-                          <Image
-                            src={option.images[0].thumb}
-                            alt={`${option.commonName} (${option.scientificName})`}
-                            width={128}
-                            height={128}
-                            unoptimized
-                            className="size-full object-cover"
-                          />
-                        ) : (
-                          <Bug className="text-muted-foreground absolute inset-0 m-auto size-6" />
-                        )}
-                      </div>
-                      <div className="min-w-0 flex-1">
                         <div
+                          aria-hidden="true"
                           className={cn(
-                            "truncate text-sm font-medium",
-                            isSelected && "text-primary",
+                            "border-input flex size-4 shrink-0 items-center justify-center rounded-[4px] border shadow-xs transition-colors",
+                            (isSelected || isExcluded) &&
+                              "bg-primary border-primary text-primary-foreground",
                           )}
                         >
-                          {option.commonName}
+                          {(isSelected || isExcluded) && <Check className="size-3" />}
                         </div>
-                        <div className="text-muted-foreground truncate text-xs italic">
-                          {option.scientificName}
+                        <div className="bg-muted relative size-16 shrink-0 overflow-hidden rounded">
+                          {option.images[0] ? (
+                            <Image
+                              src={option.images[0].thumb}
+                              alt={`${option.commonName} (${option.scientificName})`}
+                              width={128}
+                              height={128}
+                              unoptimized
+                              className="size-full object-cover"
+                            />
+                          ) : (
+                            <Bug className="text-muted-foreground absolute inset-0 m-auto size-6" />
+                          )}
                         </div>
-                      </div>
-                      {isExcluded && (
-                        <span className="text-muted-foreground text-xs">Already added</span>
-                      )}
-                    </button>
-                  </li>
-                );
-              })}
+                        <div className="min-w-0 flex-1">
+                          <div
+                            className={cn(
+                              "truncate text-sm font-medium",
+                              isSelected && "text-primary",
+                            )}
+                          >
+                            {option.commonName}
+                          </div>
+                          <div className="text-muted-foreground truncate text-xs italic">
+                            {option.scientificName}
+                          </div>
+                        </div>
+                        {isExcluded && (
+                          <span className="text-muted-foreground text-xs">Already added</span>
+                        )}
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
 
               {search.hasMore && (
-                <li className="bg-muted/30 flex justify-center p-2">
+                <div className="bg-muted/30 flex justify-center border-t p-2">
                   <Button
                     type="button"
                     variant="ghost"
@@ -257,9 +264,9 @@ export function SpeciesPickerDialog({
                   >
                     Load more
                   </Button>
-                </li>
+                </div>
               )}
-            </ul>
+            </>
           )}
         </div>
 
