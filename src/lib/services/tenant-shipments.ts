@@ -4,6 +4,7 @@ import {
   canReadShipment,
   canWriteShipment,
   canDeleteShipment,
+  canEditReleased,
   canCreateRelease,
   canManageInstitutionProfile,
 } from "@/lib/authz";
@@ -92,6 +93,9 @@ export async function updateTenantShipment(data: UpdateTenantShipmentInput) {
   const user = requireUser(await auth());
 
   if (!canWriteShipment(user)) throw new Error("FORBIDDEN");
+
+  const changesReleased = data.update_items?.some((item) => item.good_emergence !== undefined);
+  if (changesReleased && !canEditReleased(user)) throw new Error("FORBIDDEN");
 
   const { slug, id, ...shipmentData } = data;
   const tenantId = await resolveTenantBySlug(user, slug);

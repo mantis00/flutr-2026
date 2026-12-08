@@ -2,10 +2,11 @@ import { NextRequest } from "next/server";
 
 jest.mock("@/lib/services/tenant-shipments", () => ({
   SHIPMENT_ERRORS: {
-    CANNOT_DELETE_ITEM_IN_FLIGHT: "CANNOT_DELETE_ITEM_IN_FLIGHT",
+    CANNOT_DELETE_REFERENCED_SHIPMENT_ITEM: "CANNOT_DELETE_REFERENCED_SHIPMENT_ITEM",
+    DUPLICATE_SHIPMENT_ITEM: "DUPLICATE_SHIPMENT_ITEM",
     GOOD_EMERGENCE_EXCEEDS_AVAILABLE: "GOOD_EMERGENCE_EXCEEDS_AVAILABLE",
-    INVALID_INVENTORY_REDUCTION: "INVALID_INVENTORY_REDUCTION",
     SHIPMENT_ITEM_NOT_FOUND: "SHIPMENT_ITEM_NOT_FOUND",
+    STALE_SHIPMENT_ITEM: "STALE_SHIPMENT_ITEM",
   },
   RELEASE_ERRORS: {
     INVALID_QUANTITY: "Invalid quantity",
@@ -44,6 +45,10 @@ import {
   DELETE as deleteShipmentById,
 } from "@/app/api/tenant/shipments/[id]/route";
 import { GET as getShipmentReleases } from "@/app/api/tenant/shipments/[id]/releases/route";
+import {
+  SHIPMENT_ITEM_REFERENCED_MESSAGE,
+  SHIPMENT_ITEMS_CHANGED_MESSAGE,
+} from "@/lib/conflict-messages";
 
 const mockGetTenantShipments = getTenantShipments as jest.Mock;
 const mockCreateTenantShipment = createTenantShipment as jest.Mock;
@@ -54,6 +59,19 @@ const mockDeleteTenantShipments = deleteTenantShipments as jest.Mock;
 const mockGetTenantShipmentReleases = getTenantShipmentReleases as jest.Mock;
 
 const SLUG = "butterfly-house";
+
+function expectedShipmentItem(goodEmergence: number | null = 0) {
+  return {
+    number_received: 10,
+    emerged_in_transit: 0,
+    damaged_in_transit: 0,
+    diseased_in_transit: 0,
+    parasite: 0,
+    non_emergence: 0,
+    poor_emergence: 0,
+    good_emergence: goodEmergence,
+  };
+}
 
 function makeListRequest(query: Record<string, string> = {}, slug?: string) {
   const params = new URLSearchParams(query);
@@ -639,22 +657,140 @@ describe("Shipments API", () => {
         routeContext("999"),
       ))!;
       expect(response.status).toBe(404);
-      expect((await response.json()).error.code).toBe("NOT_FOUND");
+      const body = await response.json();
+      expect(body.error.code).toBe("NOT_FOUND");
+      // A missing shipment stays a genuine 404; only item-level snapshot
+      // failures inside an in-tenant shipment become a 409.
+      expect(body.error.message).toBe("Shipment not found");
     });
 
-    it("returns 409 when attempting to delete an in-flight shipment item", async () => {
-      mockUpdateTenantShipment.mockRejectedValueOnce(new Error("CANNOT_DELETE_ITEM_IN_FLIGHT"));
+    it("returns an actionable 409 for any release-referenced shipment item", async () => {
+      mockUpdateTenantShipment.mockRejectedValueOnce(
+        new Error("CANNOT_DELETE_REFERENCED_SHIPMENT_ITEM"),
+      );
 
       const response = (await patchShipmentById(
-        makePatchRequest("7", { delete_items: [1] }, SLUG),
+        makePatchRequest(
+          "7",
+          {
+            delete_items: [{ id: 1, expected_item: expectedShipmentItem() }],
+          },
+          SLUG,
+        ),
         routeContext("7"),
       ))!;
       expect(response.status).toBe(409);
-      expect((await response.json()).error.code).toBe("CONFLICT");
+      const body = await response.json();
+      expect(body.error.code).toBe("CONFLICT");
+      expect(body.error.message).toBe(SHIPMENT_ITEM_REFERENCED_MESSAGE);
     });
 
-    it("returns 409 when reducing quantities below already released butterflies", async () => {
-      mockUpdateTenantShipment.mockRejectedValueOnce(new Error("INVALID_INVENTORY_REDUCTION"));
+    it("passes a complete persisted deletion snapshot to the service", async () => {
+      mockUpdateTenantShipment.mockResolvedValueOnce(true);
+
+      const deletion = { id: 1, expected_item: expectedShipmentItem(null) };
+      const response = (await patchShipmentById(
+        makePatchRequest("7", { delete_items: [deletion] }, SLUG),
+        routeContext("7"),
+      ))!;
+
+      expect(response.status).toBe(200);
+      expect(mockUpdateTenantShipment).toHaveBeenCalledWith(
+        expect.objectContaining({ delete_items: [deletion] }),
+      );
+    });
+
+    it.each([
+      ["legacy ID-only", [1]],
+      ["missing snapshot", [{ id: 1 }]],
+      ["malformed snapshot", [{ id: 1, expected_item: { number_received: 10 } }]],
+      [
+        "duplicate IDs",
+        [
+          { id: 1, expected_item: expectedShipmentItem() },
+          { id: 1, expected_item: expectedShipmentItem() },
+        ],
+      ],
+    ])("returns 400 for %s deletion entries", async (_label, delete_items) => {
+      const response = (await patchShipmentById(
+        makePatchRequest("7", { delete_items }, SLUG),
+        routeContext("7"),
+      ))!;
+
+      expect(response.status).toBe(400);
+      expect(mockUpdateTenantShipment).not.toHaveBeenCalled();
+    });
+
+    it("returns 400 when the same ID is updated and deleted", async () => {
+      const response = (await patchShipmentById(
+        makePatchRequest(
+          "7",
+          {
+            update_items: [
+              {
+                id: 1,
+                number_received: 10,
+                emerged_in_transit: 0,
+                damaged_in_transit: 0,
+                diseased_in_transit: 0,
+                parasite: 0,
+                non_emergence: 0,
+                poor_emergence: 0,
+                expected_item: expectedShipmentItem(),
+              },
+            ],
+            delete_items: [{ id: 1, expected_item: expectedShipmentItem() }],
+          },
+          SLUG,
+        ),
+        routeContext("7"),
+      ))!;
+
+      expect(response.status).toBe(400);
+      expect(mockUpdateTenantShipment).not.toHaveBeenCalled();
+    });
+
+    it("returns the stale-item 409 when a deletion references a missing or foreign shipment item", async () => {
+      mockUpdateTenantShipment.mockRejectedValueOnce(new Error("SHIPMENT_ITEM_NOT_FOUND"));
+
+      const response = (await patchShipmentById(
+        makePatchRequest(
+          "7",
+          {
+            delete_items: [{ id: 999, expected_item: expectedShipmentItem() }],
+          },
+          SLUG,
+        ),
+        routeContext("7"),
+      ))!;
+
+      expect(response.status).toBe(409);
+      const body = await response.json();
+      expect(body.error.code).toBe("CONFLICT");
+      expect(body.error.message).toBe(SHIPMENT_ITEMS_CHANGED_MESSAGE);
+    });
+
+    it("gives a missing item and a stale snapshot the identical response (no disclosure)", async () => {
+      const send = async (serviceError: string) => {
+        mockUpdateTenantShipment.mockRejectedValueOnce(new Error(serviceError));
+        const response = (await patchShipmentById(
+          makePatchRequest(
+            "7",
+            { delete_items: [{ id: 999, expected_item: expectedShipmentItem() }] },
+            SLUG,
+          ),
+          routeContext("7"),
+        ))!;
+        return { status: response.status, body: await response.json() };
+      };
+
+      const missing = await send("SHIPMENT_ITEM_NOT_FOUND");
+      const stale = await send("STALE_SHIPMENT_ITEM");
+      expect(missing).toEqual(stale);
+    });
+
+    it("returns 409 for a stale shipment item snapshot", async () => {
+      mockUpdateTenantShipment.mockRejectedValueOnce(new Error("STALE_SHIPMENT_ITEM"));
 
       const response = (await patchShipmentById(
         makePatchRequest(
@@ -670,6 +806,8 @@ describe("Shipments API", () => {
                 parasite: 0,
                 non_emergence: 0,
                 poor_emergence: 0,
+                good_emergence: 1,
+                expected_item: expectedShipmentItem(),
               },
             ],
           },
@@ -678,7 +816,84 @@ describe("Shipments API", () => {
         routeContext("7"),
       ))!;
       expect(response.status).toBe(409);
-      expect((await response.json()).error.code).toBe("CONFLICT");
+      const body = await response.json();
+      expect(body.error.code).toBe("CONFLICT");
+      expect(body.error.message).toBe(SHIPMENT_ITEMS_CHANGED_MESSAGE);
+      // Recovery has already reloaded current values by the time this is shown.
+      expect(body.error.message).not.toMatch(/reload/i);
+    });
+
+    it("passes a numeric Released edit and complete expected snapshot to the service", async () => {
+      mockUpdateTenantShipment.mockResolvedValueOnce(true);
+
+      const response = (await patchShipmentById(
+        makePatchRequest(
+          "7",
+          {
+            update_items: [
+              {
+                id: 1,
+                number_received: 10,
+                emerged_in_transit: 0,
+                damaged_in_transit: 0,
+                diseased_in_transit: 0,
+                parasite: 0,
+                non_emergence: 0,
+                poor_emergence: 0,
+                good_emergence: 4,
+                expected_item: expectedShipmentItem(3),
+              },
+            ],
+          },
+          SLUG,
+        ),
+        routeContext("7"),
+      ))!;
+
+      expect(response.status).toBe(200);
+      expect(mockUpdateTenantShipment).toHaveBeenCalledWith(
+        expect.objectContaining({
+          update_items: [
+            expect.objectContaining({
+              good_emergence: 4,
+              expected_item: expectedShipmentItem(3),
+            }),
+          ],
+        }),
+      );
+    });
+
+    it.each([
+      [{ good_emergence: null, expected_item: expectedShipmentItem() }],
+      [{ good_emergence: 1, expected_item: undefined }],
+      [{ expected_good_emergence: 1, expected_item: expectedShipmentItem() }],
+      [{ good_emergence: 1, expected_item: expectedShipmentItem(null) }],
+    ])("rejects an invalid shipment update contract %p", async (releasedFields) => {
+      const response = (await patchShipmentById(
+        makePatchRequest(
+          "7",
+          {
+            update_items: [
+              {
+                id: 1,
+                number_received: 10,
+                emerged_in_transit: 0,
+                damaged_in_transit: 0,
+                diseased_in_transit: 0,
+                parasite: 0,
+                non_emergence: 0,
+                poor_emergence: 0,
+                ...releasedFields,
+              },
+            ],
+          },
+          SLUG,
+        ),
+        routeContext("7"),
+      ))!;
+
+      expect(response.status).toBe(400);
+      expect(mockUpdateTenantShipment).not.toHaveBeenCalled();
     });
 
     it("returns a clear 409 when aggregate Released exceeds post-edit availability", async () => {
@@ -698,6 +913,7 @@ describe("Shipments API", () => {
                 parasite: 0,
                 non_emergence: 0,
                 poor_emergence: 0,
+                expected_item: expectedShipmentItem(5),
               },
             ],
           },
@@ -712,7 +928,7 @@ describe("Shipments API", () => {
       expect(body.error.message).toBe("Released cannot exceed number received minus total losses");
     });
 
-    it("returns 404 when update_items references an item not in this shipment", async () => {
+    it("returns the stale-item 409 when update_items references an item not in this shipment", async () => {
       mockUpdateTenantShipment.mockRejectedValueOnce(new Error("SHIPMENT_ITEM_NOT_FOUND"));
 
       const response = (await patchShipmentById(
@@ -729,6 +945,7 @@ describe("Shipments API", () => {
                 parasite: 0,
                 non_emergence: 0,
                 poor_emergence: 0,
+                expected_item: expectedShipmentItem(),
               },
             ],
           },
@@ -736,8 +953,10 @@ describe("Shipments API", () => {
         ),
         routeContext("7"),
       ))!;
-      expect(response.status).toBe(404);
-      expect((await response.json()).error.code).toBe("NOT_FOUND");
+      expect(response.status).toBe(409);
+      const body = await response.json();
+      expect(body.error.code).toBe("CONFLICT");
+      expect(body.error.message).toBe(SHIPMENT_ITEMS_CHANGED_MESSAGE);
     });
 
     it("returns 200 on successful update", async () => {

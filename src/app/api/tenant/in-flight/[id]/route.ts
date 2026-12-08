@@ -12,7 +12,7 @@ import {
 } from "@/lib/api-response";
 import { idParamSchema } from "@/lib/validation/params";
 import { requireValidBody } from "@/lib/validation/request";
-import { updateInFlightQuantitySchema } from "@/lib/validation/releases";
+import { deleteInFlightBodySchema, updateInFlightQuantitySchema } from "@/lib/validation/releases";
 import { handleTenantError } from "@/lib/tenant";
 import {
   deleteTenantInFlight,
@@ -74,6 +74,13 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
         return conflict(error.message);
       }
 
+      if (
+        error.message === RELEASE_ERRORS.STALE_RELEASE_STATE ||
+        error.message === RELEASE_ERRORS.CLAMP_CONFIRMATION_REQUIRED
+      ) {
+        return conflict(error.message);
+      }
+
       if (error.message === "UNAUTHORIZED") return unauthorized();
       if (error.message === "FORBIDDEN") return forbidden();
       if (error.message === "NOT_FOUND") return notFound("Institution not found");
@@ -101,9 +108,13 @@ export async function DELETE(request: NextRequest, context: RouteContext) {
       return invalidRequest("Invalid request parameters", result.error.issues);
     }
 
+    const bodyResult = await requireValidBody(request, deleteInFlightBodySchema);
+    if ("error" in bodyResult) return bodyResult.error;
+
     await deleteTenantInFlight({
       slug,
       inFlightId: result.data.id,
+      ...bodyResult.data,
     });
 
     return ok({ deleted: true });
@@ -122,6 +133,13 @@ export async function DELETE(request: NextRequest, context: RouteContext) {
       }
 
       if (error.message === RELEASE_ERRORS.GOOD_EMERGENCE_UNDERFLOW) {
+        return conflict(error.message);
+      }
+
+      if (
+        error.message === RELEASE_ERRORS.STALE_RELEASE_STATE ||
+        error.message === RELEASE_ERRORS.CLAMP_CONFIRMATION_REQUIRED
+      ) {
         return conflict(error.message);
       }
 

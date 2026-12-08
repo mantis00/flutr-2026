@@ -126,7 +126,7 @@ export default async function ShipmentsGuidePage({
             src: "/docs/guides/shipments-force-edit.webp",
             alt: "The Edit shipment items confirmation dialog warning that editing bypasses release tracking",
             caption:
-              "Read before you edit: the confirmation warns that editing bypasses release tracking, and that reductions below already-released quantities are rejected.",
+              "Read before you edit: the confirmation explains that Released is an authoritative shipment total and may differ from release-event history.",
           }}
         >
           <p>
@@ -138,8 +138,18 @@ export default async function ShipmentsGuidePage({
           <p>
             Click <strong>Edit items</strong> to correct the numbers. If the shipment already has
             releases recorded against it, Flutr asks you to confirm first. That edit{" "}
-            <strong>bypasses release tracking</strong> — use it only to fix data entry mistakes. Any
-            reduction below a quantity you have already released is rejected.
+            <strong>bypasses release tracking</strong> — use it only to fix data entry mistakes. You
+            can correct <strong>Released</strong> directly when it is a number. Historical rows that
+            show <strong>Unknown</strong> stay read-only. Released is the shipment&apos;s
+            authoritative aggregate and can intentionally differ from the total in release-event
+            history.
+          </p>
+          <p>
+            Flutr checks that Received, every loss, and Released are still the values you originally
+            opened before it updates or removes a persisted item. If someone else changed the item,
+            your edit or removal is not applied. Current values are loaded instead so you can review
+            them and choose whether to save a new correction. An item referenced by a release or
+            release-associated loss cannot be removed.
           </p>
           <GuideNote>
             <p>

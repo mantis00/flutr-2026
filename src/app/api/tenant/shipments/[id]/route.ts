@@ -13,6 +13,10 @@ import {
 import { requireValidBody } from "@/lib/validation/request";
 import { shipmentIdParamsSchema, updateShipmentBodySchema } from "@/lib/validation/shipments";
 import { handleTenantError } from "@/lib/tenant";
+import {
+  SHIPMENT_ITEM_REFERENCED_MESSAGE,
+  SHIPMENT_ITEMS_CHANGED_MESSAGE,
+} from "@/lib/conflict-messages";
 
 import {
   getTenantShipmentById,
@@ -93,8 +97,11 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
 
     return ok({ updated: true });
   } catch (error) {
-    if (error instanceof Error && error.message === SHIPMENT_ERRORS.CANNOT_DELETE_ITEM_IN_FLIGHT) {
-      return conflict("Cannot delete a shipment item that has in-flight records");
+    if (
+      error instanceof Error &&
+      error.message === SHIPMENT_ERRORS.CANNOT_DELETE_REFERENCED_SHIPMENT_ITEM
+    ) {
+      return conflict(SHIPMENT_ITEM_REFERENCED_MESSAGE);
     }
 
     if (
@@ -104,12 +111,19 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
       return conflict("Released cannot exceed number received minus total losses");
     }
 
-    if (error instanceof Error && error.message === SHIPMENT_ERRORS.INVALID_INVENTORY_REDUCTION) {
-      return conflict("Cannot reduce shipment quantities below already released butterflies");
-    }
-
-    if (error instanceof Error && error.message === SHIPMENT_ERRORS.SHIPMENT_ITEM_NOT_FOUND) {
-      return notFound("Shipment item not found");
+    // Every persisted update/delete carries the item snapshot the client loaded,
+    // so an item that no longer matches — or is no longer in this shipment — is
+    // an optimistic-concurrency conflict, not a missing resource. The shipment
+    // header was already verified in-tenant (missing → "Shipment not found" 404
+    // above), and the item lookup is tenant- and shipment-scoped, so deleted,
+    // other-shipment, other-institution, and never-existing IDs all reach this
+    // branch and get one identical response: nothing reveals where an ID lives.
+    if (
+      error instanceof Error &&
+      (error.message === SHIPMENT_ERRORS.STALE_SHIPMENT_ITEM ||
+        error.message === SHIPMENT_ERRORS.SHIPMENT_ITEM_NOT_FOUND)
+    ) {
+      return conflict(SHIPMENT_ITEMS_CHANGED_MESSAGE);
     }
 
     if (error instanceof Error) {

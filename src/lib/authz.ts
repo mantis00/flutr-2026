@@ -121,6 +121,10 @@ export function canWriteShipment(user: AuthenticatedUser): boolean {
   return can(user, "CREATE_SHIPMENT");
 }
 
+export function canEditReleased(user: AuthenticatedUser): boolean {
+  return can(user, "EDIT_RELEASED");
+}
+
 export function canDeleteShipment(user: AuthenticatedUser): boolean {
   return can(user, "DELETE_SHIPMENT");
 }

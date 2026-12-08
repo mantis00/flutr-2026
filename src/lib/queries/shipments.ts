@@ -30,11 +30,36 @@ export type CreateShipmentPayload = Omit<CreateShipmentBody, "items"> & {
 };
 
 export const SHIPMENT_ERRORS = {
-  CANNOT_DELETE_ITEM_IN_FLIGHT: "CANNOT_DELETE_ITEM_IN_FLIGHT",
+  CANNOT_DELETE_REFERENCED_SHIPMENT_ITEM: "CANNOT_DELETE_REFERENCED_SHIPMENT_ITEM",
+  DUPLICATE_SHIPMENT_ITEM: "DUPLICATE_SHIPMENT_ITEM",
   GOOD_EMERGENCE_EXCEEDS_AVAILABLE: "GOOD_EMERGENCE_EXCEEDS_AVAILABLE",
-  INVALID_INVENTORY_REDUCTION: "INVALID_INVENTORY_REDUCTION",
   SHIPMENT_ITEM_NOT_FOUND: "SHIPMENT_ITEM_NOT_FOUND",
+  STALE_SHIPMENT_ITEM: "STALE_SHIPMENT_ITEM",
 } as const;
+
+const SHIPMENT_ITEM_RELEASE_REFERENCE_CONSTRAINTS = new Set([
+  "fk_in_flight_shipment_item_institution",
+  "fk_release_event_losses_shipment_item_institution",
+]);
+
+function isShipmentItemReleaseReferenceViolation(error: unknown): boolean {
+  if (error === null || typeof error !== "object") return false;
+
+  const current = error as {
+    code?: unknown;
+    constraint_name?: unknown;
+    cause?: unknown;
+  };
+  if (
+    current.code === "23503" &&
+    typeof current.constraint_name === "string" &&
+    SHIPMENT_ITEM_RELEASE_REFERENCE_CONSTRAINTS.has(current.constraint_name)
+  ) {
+    return true;
+  }
+
+  return current.cause !== undefined && isShipmentItemReleaseReferenceViolation(current.cause);
+}
 
 /**
  * Parse a YYYY-MM-DD date-only string into a UTC start-of-day Date.
@@ -251,6 +276,16 @@ export async function getShipmentWithItems(institutionId: number, shipmentId: nu
       inFlightQuantity: sql<number>`coalesce(sum(${in_flight.quantity}), 0)::int`.as(
         "in_flight_quantity",
       ),
+
+      // Mirrors updateShipment's deletion precheck so the UI can explain, before
+      // Save, that an item cannot be removed: any `in_flight` row (joined above)
+      // or any release-attributed loss row, both scoped to this institution.
+      // Display-only; the server precheck and FKs stay authoritative.
+      hasReleaseReference: sql<boolean>`(count(${in_flight.id}) > 0 or exists (
+        select 1 from ${release_event_losses}
+        where ${release_event_losses.shipment_item_id} = ${shipment_items.id}
+          and ${release_event_losses.institution_id} = ${shipment_items.institution_id}
+      ))`.as("has_release_reference"),
     })
     .from(shipment_items)
     .leftJoin(butterfly_species, eq(shipment_items.butterfly_species_id, butterfly_species.id))
@@ -477,64 +512,122 @@ export async function updateShipment(
   shipmentId: number,
   payload: UpdateShipmentBody,
 ) {
-  return db.transaction(async (tx) => {
-    // Determine whether the shipment header exists up front so the route can
-    // return 404 when there is nothing to update.
-    const [existingShipment] = await tx
-      .select({ id: shipments.id })
-      .from(shipments)
-      .where(and(eq(shipments.id, shipmentId), eq(shipments.institution_id, institutionId)))
-      .limit(1);
+  try {
+    return await db.transaction(async (tx) => {
+      // Determine whether the shipment header exists up front so the route can
+      // return 404 when there is nothing to update.
+      const [existingShipment] = await tx
+        .select({ id: shipments.id })
+        .from(shipments)
+        .where(and(eq(shipments.id, shipmentId), eq(shipments.institution_id, institutionId)))
+        .limit(1);
 
-    if (!existingShipment) return false;
+      if (!existingShipment) return false;
 
-    if (payload.supplier_code || payload.shipment_date || payload.arrival_date) {
-      const updateData: Record<string, unknown> = {};
+      const validatedItemUpdates: Array<{
+        item: NonNullable<UpdateShipmentBody["update_items"]>[number];
+        finalGoodEmergence: number | null;
+      }> = [];
 
-      if (payload.supplier_code) updateData.supplier_code = payload.supplier_code;
-      if (payload.shipment_date) updateData.shipment_date = payload.shipment_date;
-      if (payload.arrival_date) updateData.arrival_date = payload.arrival_date;
+      const updateItems = payload.update_items ?? [];
+      const deleteItems = payload.delete_items ?? [];
+      const updateItemIds = updateItems.map((item) => item.id);
+      const deleteItemIds = deleteItems.map((item) => item.id);
 
-      await tx
-        .update(shipments)
-        .set(updateData)
-        .where(and(eq(shipments.id, shipmentId), eq(shipments.institution_id, institutionId)));
-    }
+      if (
+        new Set(updateItemIds).size !== updateItemIds.length ||
+        new Set(deleteItemIds).size !== deleteItemIds.length
+      ) {
+        throw new Error(SHIPMENT_ERRORS.DUPLICATE_SHIPMENT_ITEM);
+      }
 
-    if (payload.update_items) {
-      for (const item of payload.update_items) {
-        // Lock the row to serialize with concurrent release creation (which also locks shipment_items)
-        const lockedRows = await tx
+      const updateIdSet = new Set(updateItemIds);
+      if (deleteItemIds.some((id) => updateIdSet.has(id))) {
+        throw new Error(SHIPMENT_ERRORS.DUPLICATE_SHIPMENT_ITEM);
+      }
+
+      const touchedItemIds = Array.from(new Set([...updateItemIds, ...deleteItemIds])).sort(
+        (a, b) => a - b,
+      );
+
+      let lockedRows: Array<{
+        id: number;
+        numberReceived: number;
+        emergedInTransit: number;
+        damagedInTransit: number;
+        diseasedInTransit: number;
+        parasite: number;
+        nonEmergence: number;
+        poorEmergence: number;
+        goodEmergence: number | null;
+      }> = [];
+
+      // Lock every edited item in one deterministic order. Release mutations
+      // lock the same rows, so the shared order prevents multi-item deadlocks
+      // and makes the expected-value check below observe the latest committed
+      // aggregate before any shipment write occurs.
+      if (touchedItemIds.length > 0) {
+        lockedRows = await tx
           .select({
             id: shipment_items.id,
+            numberReceived: shipment_items.number_received,
+            emergedInTransit: shipment_items.emerged_in_transit,
+            damagedInTransit: shipment_items.damaged_in_transit,
+            diseasedInTransit: shipment_items.diseased_in_transit,
+            parasite: shipment_items.parasite,
+            nonEmergence: shipment_items.non_emergence,
+            poorEmergence: shipment_items.poor_emergence,
             goodEmergence: shipment_items.good_emergence,
           })
           .from(shipment_items)
           .where(
             and(
-              eq(shipment_items.id, item.id),
               eq(shipment_items.institution_id, institutionId),
               eq(shipment_items.shipment_id, shipmentId),
+              inArray(shipment_items.id, touchedItemIds),
             ),
           )
+          .orderBy(asc(shipment_items.id))
           .for("update");
+      }
 
-        if (lockedRows.length === 0) {
+      if (lockedRows.length !== touchedItemIds.length) {
+        throw new Error(SHIPMENT_ERRORS.SHIPMENT_ITEM_NOT_FOUND);
+      }
+
+      const lockedById = new Map(lockedRows.map((row) => [row.id, row]));
+
+      const snapshotMatches = (
+        locked: (typeof lockedRows)[number],
+        expected:
+          | NonNullable<UpdateShipmentBody["update_items"]>[number]["expected_item"]
+          | NonNullable<UpdateShipmentBody["delete_items"]>[number]["expected_item"],
+      ) =>
+        locked.numberReceived === expected.number_received &&
+        locked.emergedInTransit === expected.emerged_in_transit &&
+        locked.damagedInTransit === expected.damaged_in_transit &&
+        locked.diseasedInTransit === expected.diseased_in_transit &&
+        locked.parasite === expected.parasite &&
+        locked.nonEmergence === expected.non_emergence &&
+        locked.poorEmergence === expected.poor_emergence &&
+        locked.goodEmergence === expected.good_emergence;
+
+      for (const item of updateItems) {
+        const locked = lockedById.get(item.id);
+        if (!locked) {
           throw new Error(SHIPMENT_ERRORS.SHIPMENT_ITEM_NOT_FOUND);
         }
 
-        const [inFlightRow] = await tx
-          .select({ total: sql<number>`coalesce(sum(${in_flight.quantity}), 0)` })
-          .from(in_flight)
-          .where(
-            and(
-              eq(in_flight.shipment_item_id, item.id),
-              eq(in_flight.institution_id, institutionId),
-            ),
-          );
+        const expected = item.expected_item;
+        if (!snapshotMatches(locked, expected)) {
+          throw new Error(SHIPMENT_ERRORS.STALE_SHIPMENT_ITEM);
+        }
 
-        const inFlightTotal = inFlightRow?.total ?? 0;
-        const goodEmergence = lockedRows[0].goodEmergence;
+        const changesReleased = item.good_emergence !== undefined;
+        if (changesReleased && locked.goodEmergence === null) {
+          throw new Error(SHIPMENT_ERRORS.STALE_SHIPMENT_ITEM);
+        }
+        const finalGoodEmergence = changesReleased ? item.good_emergence! : locked.goodEmergence;
 
         const availableAfterUpdate =
           item.number_received -
@@ -545,14 +638,68 @@ export async function updateShipment(
           item.non_emergence -
           item.poor_emergence;
 
-        if (goodEmergence !== null && availableAfterUpdate < goodEmergence) {
+        if (finalGoodEmergence !== null && availableAfterUpdate < finalGoodEmergence) {
           throw new Error(SHIPMENT_ERRORS.GOOD_EMERGENCE_EXCEEDS_AVAILABLE);
         }
 
-        if (availableAfterUpdate < inFlightTotal) {
-          throw new Error(SHIPMENT_ERRORS.INVALID_INVENTORY_REDUCTION);
-        }
+        validatedItemUpdates.push({ item, finalGoodEmergence });
+      }
 
+      for (const item of deleteItems) {
+        const locked = lockedById.get(item.id);
+        if (!locked) {
+          throw new Error(SHIPMENT_ERRORS.SHIPMENT_ITEM_NOT_FOUND);
+        }
+        if (!snapshotMatches(locked, item.expected_item)) {
+          throw new Error(SHIPMENT_ERRORS.STALE_SHIPMENT_ITEM);
+        }
+      }
+
+      if (deleteItemIds.length > 0) {
+        const inFlightReferences = await tx
+          .select({ shipmentItemId: in_flight.shipment_item_id })
+          .from(in_flight)
+          .where(
+            and(
+              eq(in_flight.institution_id, institutionId),
+              inArray(in_flight.shipment_item_id, deleteItemIds),
+            ),
+          )
+          .limit(1);
+
+        const lossReferences = await tx
+          .select({ shipmentItemId: release_event_losses.shipment_item_id })
+          .from(release_event_losses)
+          .where(
+            and(
+              eq(release_event_losses.institution_id, institutionId),
+              inArray(release_event_losses.shipment_item_id, deleteItemIds),
+            ),
+          )
+          .limit(1);
+
+        if (inFlightReferences.length > 0 || lossReferences.length > 0) {
+          throw new Error(SHIPMENT_ERRORS.CANNOT_DELETE_REFERENCED_SHIPMENT_ITEM);
+        }
+      }
+
+      // Every affected item snapshot has now been checked under its row lock.
+      // Only after all checks pass do any shipment or item writes begin.
+      if (payload.supplier_code || payload.shipment_date || payload.arrival_date) {
+        const updateData: Record<string, unknown> = {};
+
+        if (payload.supplier_code) updateData.supplier_code = payload.supplier_code;
+        if (payload.shipment_date) updateData.shipment_date = payload.shipment_date;
+        if (payload.arrival_date) updateData.arrival_date = payload.arrival_date;
+
+        await tx
+          .update(shipments)
+          .set(updateData)
+          .where(and(eq(shipments.id, shipmentId), eq(shipments.institution_id, institutionId)));
+      }
+
+      for (const { item, finalGoodEmergence } of validatedItemUpdates) {
+        const changesReleased = item.good_emergence !== undefined;
         await tx
           .update(shipment_items)
           .set({
@@ -563,6 +710,8 @@ export async function updateShipment(
             parasite: item.parasite,
             non_emergence: item.non_emergence,
             poor_emergence: item.poor_emergence,
+            ...(changesReleased ? { good_emergence: finalGoodEmergence } : {}),
+            updated_at: new Date(),
           })
           .where(
             and(
@@ -572,66 +721,55 @@ export async function updateShipment(
             ),
           );
       }
-    }
 
-    if (payload.add_items) {
-      await ensureSpeciesLinksForInstitution(
-        institutionId,
-        payload.add_items.map((item) => item.butterfly_species_id),
-        tx,
-      );
-
-      const rows = payload.add_items.map((item) => ({
-        institution_id: institutionId,
-        shipment_id: shipmentId,
-        butterfly_species_id: item.butterfly_species_id,
-        number_received: item.number_received,
-        emerged_in_transit: item.emerged_in_transit,
-        damaged_in_transit: item.damaged_in_transit,
-        diseased_in_transit: item.diseased_in_transit,
-        parasite: item.parasite,
-        non_emergence: item.non_emergence,
-        poor_emergence: item.poor_emergence,
-      }));
-
-      await tx.insert(shipment_items).values(rows);
-    }
-
-    if (payload.delete_items) {
-      const rows = await tx
-        .select({
-          shipmentItemId: in_flight.shipment_item_id,
-        })
-        .from(in_flight)
-        .where(
-          and(
-            eq(in_flight.institution_id, institutionId),
-            inArray(in_flight.shipment_item_id, payload.delete_items),
-          ),
+      if (payload.add_items) {
+        await ensureSpeciesLinksForInstitution(
+          institutionId,
+          payload.add_items.map((item) => item.butterfly_species_id),
+          tx,
         );
 
-      if (rows.length > 0) {
-        throw new Error(SHIPMENT_ERRORS.CANNOT_DELETE_ITEM_IN_FLIGHT);
+        const rows = payload.add_items.map((item) => ({
+          institution_id: institutionId,
+          shipment_id: shipmentId,
+          butterfly_species_id: item.butterfly_species_id,
+          number_received: item.number_received,
+          emerged_in_transit: item.emerged_in_transit,
+          damaged_in_transit: item.damaged_in_transit,
+          diseased_in_transit: item.diseased_in_transit,
+          parasite: item.parasite,
+          non_emergence: item.non_emergence,
+          poor_emergence: item.poor_emergence,
+        }));
+
+        await tx.insert(shipment_items).values(rows);
       }
 
-      const deleted = await tx
-        .delete(shipment_items)
-        .where(
-          and(
-            eq(shipment_items.institution_id, institutionId),
-            eq(shipment_items.shipment_id, shipmentId),
-            inArray(shipment_items.id, payload.delete_items),
-          ),
-        )
-        .returning({ id: shipment_items.id });
+      if (deleteItemIds.length > 0) {
+        const deleted = await tx
+          .delete(shipment_items)
+          .where(
+            and(
+              eq(shipment_items.institution_id, institutionId),
+              eq(shipment_items.shipment_id, shipmentId),
+              inArray(shipment_items.id, deleteItemIds),
+            ),
+          )
+          .returning({ id: shipment_items.id });
 
-      if (deleted.length !== payload.delete_items.length) {
-        throw new Error(SHIPMENT_ERRORS.SHIPMENT_ITEM_NOT_FOUND);
+        if (deleted.length !== deleteItemIds.length) {
+          throw new Error(SHIPMENT_ERRORS.SHIPMENT_ITEM_NOT_FOUND);
+        }
       }
+
+      return true;
+    });
+  } catch (error: unknown) {
+    if (isShipmentItemReleaseReferenceViolation(error)) {
+      throw new Error(SHIPMENT_ERRORS.CANNOT_DELETE_REFERENCED_SHIPMENT_ITEM);
     }
-
-    return true;
-  });
+    throw error;
+  }
 }
 
 /**

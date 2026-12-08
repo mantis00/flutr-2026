@@ -3,6 +3,7 @@ import {
   normalizeRole,
   AUTH_ERRORS,
   canDeleteShipment,
+  canEditReleased,
   canWriteShipment,
 } from "@/lib/authz";
 import { hasPermission } from "@/lib/permissions";
@@ -108,5 +109,18 @@ describe("shipment deletion permission", () => {
 
   it("does not grant shipment deletion to unknown roles", () => {
     expect(hasPermission("unknown", "DELETE_SHIPMENT")).toBe(false);
+  });
+});
+
+describe("manual Released permission", () => {
+  it.each(["EMPLOYEE", "ADMIN", "SUPERUSER"] as const)("grants EDIT_RELEASED to %s", (role) => {
+    const user = requireUser(makeSession({ role }));
+
+    expect(hasPermission(role, "EDIT_RELEASED")).toBe(true);
+    expect(canEditReleased(user)).toBe(true);
+  });
+
+  it("does not grant EDIT_RELEASED to unknown roles", () => {
+    expect(hasPermission("unknown", "EDIT_RELEASED")).toBe(false);
   });
 });

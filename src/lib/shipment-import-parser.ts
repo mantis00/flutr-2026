@@ -1,3 +1,5 @@
+import { POSTGRES_INTEGER_MAX } from "@/lib/quantity";
+
 export function normalizeScientificName(value: string) {
   return value.trim().toLowerCase().replace(/\s+/g, " ");
 }
@@ -181,7 +183,7 @@ const STRICT_METRIC_KEYS = [
  * `parseShipmentImportRowsStrict`, and again on the aggregated/summed value in
  * `groupShipmentImportRowsStrict`, since summing several individually in-bounds rows can still
  * overflow. */
-export const POSTGRES_INTEGER_MAX = 2_147_483_647;
+export { POSTGRES_INTEGER_MAX } from "@/lib/quantity";
 
 // Keep explicit (not positionally derived from CANONICAL_SHIPMENT_IMPORT_HEADERS) so a reorder
 // of either list is a visible diff in both places; the parser test suite asserts they agree.

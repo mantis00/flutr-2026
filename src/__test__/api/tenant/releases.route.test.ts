@@ -113,12 +113,22 @@ function makePostReleaseInFlightRequest(
 }
 
 function makeReleaseDetailRequest(releaseId: string, method: "GET" | "DELETE", slug?: string) {
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> =
+    method === "DELETE" ? { "content-type": "application/json" } : {};
   if (slug) headers["x-tenant-slug"] = slug;
 
   return new NextRequest(`http://localhost/api/tenant/releases/${releaseId}`, {
     method,
     headers,
+    ...(method === "DELETE"
+      ? {
+          body: JSON.stringify({
+            expected_items: [],
+            expected_losses: [],
+            clamp_confirmations: [],
+          }),
+        }
+      : {}),
   });
 }
 
@@ -171,6 +181,7 @@ function validInFlightPayload() {
   return {
     shipment_item_id: 101,
     quantity: 3,
+    expected_good_emergence: 5,
   };
 }
 
@@ -1089,7 +1100,13 @@ describe("Tenant Releases API", () => {
       ))!;
       expect(response.status).toBe(200);
       expect((await response.json()).deleted).toBe(true);
-      expect(mockDeleteTenantRelease).toHaveBeenCalledWith({ slug: SLUG, releaseId: 500 });
+      expect(mockDeleteTenantRelease).toHaveBeenCalledWith({
+        slug: SLUG,
+        releaseId: 500,
+        expected_items: [],
+        expected_losses: [],
+        clamp_confirmations: [],
+      });
     });
   });
 });
