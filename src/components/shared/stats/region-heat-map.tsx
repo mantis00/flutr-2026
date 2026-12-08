@@ -199,15 +199,21 @@ export default function RegionHeatMap({
                         : COUNTRY_BASE_FILL;
                       const ariaLabel = mappedRegion
                         ? `${geography.properties?.name}: ${mappedRegion.label}, ${mappedRegion.count} species represented`
-                        : `${geography.properties?.name}: no mapped butterfly region data`;
+                        : undefined;
 
+                      // Only mapped countries are controls. Unmapped ones carry no data, so they
+                      // are hidden from assistive tech and take no focus at all: an explicit
+                      // undefined drops react-simple-maps' default tabIndex="0", whereas -1 would
+                      // still let a click focus a hidden path. Region data stays reachable through
+                      // the region buttons beside the map.
                       return (
                         <Geography
                           key={geography.rsmKey}
                           geography={geography}
                           aria-label={ariaLabel}
+                          aria-hidden={isInteractive ? undefined : true}
                           role={isInteractive ? "button" : undefined}
-                          tabIndex={isInteractive ? 0 : -1}
+                          tabIndex={isInteractive ? 0 : undefined}
                           aria-pressed={isInteractive ? isSelected : undefined}
                           onClick={() => {
                             if (!isInteractive || !mappedRegion) return;

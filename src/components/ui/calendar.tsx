@@ -4,6 +4,7 @@ import * as React from "react";
 import { ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon } from "lucide-react";
 import { DayPicker, getDefaultClassNames, type DayButton } from "react-day-picker";
 
+import { calendarDayLabel } from "@/lib/calendar-day-label";
 import { cn } from "@/lib/utils";
 import { Button, buttonVariants } from "@/components/ui/button";
 
@@ -14,6 +15,7 @@ function Calendar({
   captionLayout = "label",
   buttonVariant = "ghost",
   formatters,
+  labels,
   components,
   ...props
 }: React.ComponentProps<typeof DayPicker> & {
@@ -34,6 +36,11 @@ function Calendar({
       formatters={{
         formatMonthDropdown: (date) => date.toLocaleString("default", { month: "short" }),
         ...formatters,
+      }}
+      // Day names keep the visible number as a whole word ("December 1", not "December 1st").
+      labels={{
+        labelDayButton: calendarDayLabel,
+        ...labels,
       }}
       classNames={{
         root: cn("w-fit", defaultClassNames.root),

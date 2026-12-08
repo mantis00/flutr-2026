@@ -36,6 +36,11 @@
   --color-secondary: var(--secondary);
   --color-primary-foreground: var(--primary-foreground);
   --color-primary: var(--primary);
+  /* Institution colour as text, per mode (set by [institution]/layout.tsx; contrast-checked against
+     the surfaces listed in src/lib/theme-color.ts). Use as `text-primary-text
+     dark:text-primary-text-dark`. Without an institution colour they fall back to --primary. */
+  --color-primary-text: var(--primary-text, var(--primary));
+  --color-primary-text-dark: var(--primary-text-dark, var(--primary));
   --color-popover-foreground: var(--popover-foreground);
   --color-popover: var(--popover);
   --color-card-foreground: var(--card-foreground);
@@ -51,6 +56,8 @@
 
 :root {
   --radius: 0.625rem;
+  /* --background, --card and --muted/50 are mirrored as hex in src/lib/theme-color.ts
+     (accent text surfaces); update both together. */
   --background: oklch(1 0 0);
   --foreground: oklch(0.145 0 0);
   --card: oklch(1 0 0);
@@ -62,7 +69,7 @@
   --secondary: oklch(0.97 0 0);
   --secondary-foreground: oklch(0.205 0 0);
   --muted: oklch(0.97 0 0);
-  --muted-foreground: oklch(0.556 0 0);
+  --muted-foreground: oklch(0.53 0 0);
   --accent: oklch(0.97 0 0);
   --accent-foreground: oklch(0.205 0 0);
   --success: oklch(0.596 0.145 163.225);

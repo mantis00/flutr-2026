@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useParams, usePathname } from "next/navigation";
 import { useSession } from "next-auth/react";
 import { Shield, X, LayoutDashboard, Building2, Package, Leaf, Warehouse } from "lucide-react";
@@ -79,13 +79,26 @@ function PanelSection({
 }
 
 export function AuthNavPanel() {
-  const [open, setOpen] = useState(true);
+  // Closed by default: when open, the fixed panel covers page content and focused controls
+  // (WCAG 2.4.11). The "Open admin navigation" button stays in the same corner.
+  const [open, setOpen] = useState(false);
   const { data: session } = useSession();
   const pathname = usePathname();
   const institution = useInstitutionData();
   const params = useParams<{ institution?: string }>();
 
-  const close = useCallback(() => setOpen(false), []);
+  // One toggle that stays mounted (disclosure pattern): it is never the element that disappears,
+  // and it comes before the panel, so the next Tab after opening reaches the panel's links.
+  const toggleRef = useRef<HTMLButtonElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const panelId = useId();
+
+  const close = useCallback(() => {
+    // The panel's content unmounts on close, so focus inside it would fall to <body>: hand it to
+    // the toggle. Focus anywhere else (Escape is caught document-wide) is left where it is.
+    if (panelRef.current?.contains(document.activeElement)) toggleRef.current?.focus();
+    setOpen(false);
+  }, []);
 
   useEffect(() => {
     if (!open) return;
@@ -109,29 +122,30 @@ export function AuthNavPanel() {
 
   return (
     <nav aria-label="Admin quick navigation" className="fixed top-16 right-4 z-50">
-      {!open ? (
-        <Button
-          variant="outline"
-          size="icon"
-          onClick={() => setOpen(true)}
-          aria-label="Open admin navigation"
-          className="bg-background shadow-lg"
-        >
+      <Button
+        ref={toggleRef}
+        variant={open ? "ghost" : "outline"}
+        size="icon"
+        onClick={() => (open ? close() : setOpen(true))}
+        aria-label={open ? "Close admin navigation" : "Open admin navigation"}
+        aria-expanded={open}
+        // Only while the panel is mounted, so the reference never dangles.
+        aria-controls={open ? panelId : undefined}
+        // Open, it sits where the panel header's close button was (panel border + header padding).
+        className={open ? "absolute top-[9px] right-[13px] size-6" : "bg-background shadow-lg"}
+      >
+        {open ? (
+          <X className="size-3.5" aria-hidden="true" />
+        ) : (
           <Shield className="size-4" aria-hidden="true" />
-        </Button>
-      ) : (
-        <div className="bg-background w-56 rounded-lg border shadow-lg">
+        )}
+      </Button>
+      {open && (
+        <div id={panelId} ref={panelRef} className="bg-background w-56 rounded-lg border shadow-lg">
           <div className="flex items-center justify-between border-b px-3 py-2">
             <p className="text-sm font-semibold">{isSuperuser ? "Admin Panel" : "Quick Nav"}</p>
-            <Button
-              variant="ghost"
-              size="icon"
-              className="size-6"
-              onClick={close}
-              aria-label="Close admin navigation"
-            >
-              <X className="size-3.5" aria-hidden="true" />
-            </Button>
+            {/* Keeps the header's size; the toggle is drawn over it. */}
+            <span className="size-6 shrink-0" aria-hidden="true" />
           </div>
 
           <div className="space-y-3 p-3">

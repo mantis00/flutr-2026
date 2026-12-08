@@ -107,6 +107,9 @@ export default function ShipmentDetailPage() {
   // Real shipment item ids are positive serials, so negative ids are an
   // unambiguous "this is a draft, send via add_items" marker.
   const tempIdCounter = useRef(0);
+  // Edit mode's "Add butterflies"; force-edit "Continue" hands focus here (the "Edit items"
+  // button that opened the prompt is gone once editing starts).
+  const addButtonRef = useRef<HTMLButtonElement>(null);
 
   const tenantHeaders = useMemo(() => ({ "x-tenant-slug": slug }), [slug]);
 
@@ -664,7 +667,12 @@ export default function ShipmentDetailPage() {
           </div>
           {editing && (
             <div className="flex flex-wrap items-center gap-2">
-              <Button variant="secondary" onClick={handleOpenPicker} disabled={saving}>
+              <Button
+                ref={addButtonRef}
+                variant="secondary"
+                onClick={handleOpenPicker}
+                disabled={saving}
+              >
                 <Plus className="size-4" />
                 Add butterflies
               </Button>
@@ -743,7 +751,15 @@ export default function ShipmentDetailPage() {
       </Card>
 
       <AlertDialog open={forceEditPrompted} onOpenChange={setForceEditPrompted}>
-        <AlertDialogContent>
+        <AlertDialogContent
+          onCloseAutoFocus={(event) => {
+            // After "Continue", start edit mode at its first control. On Cancel/Escape the
+            // button is not rendered and the dialog returns focus to "Edit items".
+            if (!addButtonRef.current) return;
+            event.preventDefault();
+            addButtonRef.current.focus();
+          }}
+        >
           <AlertDialogHeader>
             <AlertDialogTitle>Edit shipment items?</AlertDialogTitle>
             <AlertDialogDescription>

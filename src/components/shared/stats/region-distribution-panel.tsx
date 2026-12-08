@@ -168,9 +168,7 @@ export function RegionDistributionPanel({ data, speciesData, slug }: RegionDistr
                               }
                             >
                               {region.label}
-                              <span className="text-muted-foreground ml-1.5 font-normal">
-                                {region.count} species
-                              </span>
+                              <span className="ml-1.5 font-normal">{region.count} species</span>
                             </Badge>
                           </button>
                         </li>
@@ -289,9 +287,7 @@ export function RegionDistributionPanel({ data, speciesData, slug }: RegionDistr
                             }
                           >
                             {region.label}
-                            <span className="text-muted-foreground ml-1.5 font-normal">
-                              {region.count} species
-                            </span>
+                            <span className="ml-1.5 font-normal">{region.count} species</span>
                           </Badge>
                         </button>
                       </li>

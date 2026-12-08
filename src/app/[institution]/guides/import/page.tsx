@@ -286,7 +286,10 @@ export default async function ImportGuidePage({
       <GuideNote>
         <p>
           Still stuck? Email Nathan at{" "}
-          <a className="text-primary underline" href="mailto:mantisnb@iastate.edu">
+          <a
+            className="text-primary-text dark:text-primary-text-dark underline"
+            href="mailto:mantisnb@iastate.edu"
+          >
             mantisnb@iastate.edu
           </a>
           .

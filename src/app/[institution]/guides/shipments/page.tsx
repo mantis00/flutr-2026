@@ -55,7 +55,10 @@ export default async function ShipmentsGuidePage({
             <p>
               <strong>Supplier missing from the list?</strong> Suppliers are managed centrally, so
               you can&apos;t add one yourself. Email Nathan at{" "}
-              <a className="text-primary underline" href="mailto:mantisnb@iastate.edu">
+              <a
+                className="text-primary-text dark:text-primary-text-dark underline"
+                href="mailto:mantisnb@iastate.edu"
+              >
                 mantisnb@iastate.edu
               </a>{" "}
               with the supplier&apos;s name, code and country and he&apos;ll add it.
@@ -81,7 +84,10 @@ export default async function ShipmentsGuidePage({
             <p>
               <strong>Species missing from the catalog?</strong> The species list is shared across
               all institutions, so you can&apos;t add to it yourself. Email Nathan at{" "}
-              <a className="text-primary underline" href="mailto:mantisnb@iastate.edu">
+              <a
+                className="text-primary-text dark:text-primary-text-dark underline"
+                href="mailto:mantisnb@iastate.edu"
+              >
                 mantisnb@iastate.edu
               </a>{" "}
               with the scientific name and he&apos;ll add it.

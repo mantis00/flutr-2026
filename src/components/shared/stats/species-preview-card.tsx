@@ -94,7 +94,7 @@ export function SpeciesPreviewCard({ species, slug, onClose }: SpeciesPreviewCar
             </div>
             <Link
               href={`/${slug}/${encodeURIComponent(species.scientific_name)}`}
-              className="text-primary hover:text-primary/80 flex shrink-0 items-center gap-0.5 text-xs font-medium"
+              className="text-primary-text dark:text-primary-text-dark flex shrink-0 items-center gap-0.5 text-xs font-medium hover:underline"
               aria-label={`More info about ${species.name}`}
             >
               More Info
