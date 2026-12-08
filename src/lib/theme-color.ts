@@ -17,8 +17,7 @@ export function contrastRatio(a: number, b: number): number {
   return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
 }
 
-// Pure black, so the better of black and white always reaches at least 4.58:1 (with #111111 the
-// worst case was 4.35:1, below the 4.5:1 AA minimum for normal text).
+// Pure black, so the better of black and white always reaches at least 4.58:1.
 const DARK_FOREGROUND = "#000000";
 const DARK_LUMINANCE = relativeLuminance(DARK_FOREGROUND)!;
 

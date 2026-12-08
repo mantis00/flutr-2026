@@ -53,13 +53,8 @@ export function focusRestoreTarget<T extends FocusableLike>(args: {
 /**
  * Returns focus to the element that opened a dialog once it closes (WCAG 2.4.3).
  *
- * Radix returns focus to a `DialogTrigger`, but a dialog opened through `open` state (a button's
- * `onClick`, a menu item) has no trigger, so focus drops to `<body>` and keyboard users restart
- * from the top of the page. This remembers whatever held focus when the dialog opened (for a menu
- * item, the menu's button) and puts focus back there on close. Caller-provided handlers run first;
- * a caller that calls `event.preventDefault()` in `onCloseAutoFocus` decides focus itself.
- *
- * Used by the shared `DialogContent` and `AlertDialogContent`, so every dialog gets it.
+ * Radix restores focus to a `DialogTrigger`, but a dialog opened through `open` state has no
+ * trigger. A caller's `onCloseAutoFocus` that calls `event.preventDefault()` handles focus itself.
  */
 export function useDialogFocusRestore(
   onOpenAutoFocus?: FocusHandler,

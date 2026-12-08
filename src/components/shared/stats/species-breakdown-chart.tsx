@@ -165,12 +165,9 @@ export function SpeciesBreakdownChart({ data, slug }: SpeciesBreakdownChartProps
       <Card className="min-w-0">
         <CardContent className="space-y-3 pt-4">
           {/*
-            Deliberately not a link. As a link its visible text would be the cell labels, which no
-            aria-label can contain (WCAG 2.5.3), and tabIndex={-1} would still let a click focus it
-            inside aria-hidden. A plain div takes no focus. The one focusable node inside is
-            Recharts' tooltip wrapper (tabIndex={-1}, so the tooltip can hear Escape): it is never
-            in the Tab order, is pointer-events: none, and nothing focuses it, so hiding the chart
-            is safe. The link below is the accessible route to the same information.
+            Not a link: its visible text, the cell labels, can't be one accessible name (WCAG
+            2.5.3). Recharts' tooltip wrapper is tabIndex={-1}, pointer-events: none and never
+            focused, so hiding the chart is safe. The link below is the accessible route.
           */}
           <div
             aria-hidden="true"
