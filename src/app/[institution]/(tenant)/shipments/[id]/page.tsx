@@ -10,7 +10,6 @@ import { formatDateOnlyForDisplay } from "@/lib/date-only";
 import { logger } from "@/lib/logger";
 import { ROUTES } from "@/lib/routes";
 import { hasPermission } from "@/lib/permissions";
-import { parseNonNegativeQuantityInput } from "@/lib/quantity";
 
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -26,6 +25,11 @@ import {
 } from "@/components/ui/alert-dialog";
 
 import { ShipmentItemsTable } from "@/components/tenant/shipments/shipment-items-table";
+import {
+  buildExpectedShipmentItemSnapshot,
+  buildShipmentItemDeletion,
+  deriveManualReleasedDrafts,
+} from "@/components/tenant/shipments/manual-released-draft";
 import { SpeciesPickerDialog } from "@/components/tenant/shipments/species-picker-dialog";
 import {
   Table,
@@ -83,6 +87,7 @@ export default function ShipmentDetailPage() {
   const [draftItems, setDraftItems] = useState<ShipmentItemRow[]>([]);
   const [releasedInputs, setReleasedInputs] = useState<Record<number, string>>({});
   const [saving, setSaving] = useState(false);
+  const [conflictRecoveryMessage, setConflictRecoveryMessage] = useState<string | null>(null);
 
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -101,9 +106,16 @@ export default function ShipmentDetailPage() {
   const tenantHeaders = useMemo(() => ({ "x-tenant-slug": slug }), [slug]);
 
   const loadShipment = useCallback(
-    async (signal?: AbortSignal) => {
+    async (
+      signal?: AbortSignal,
+      options?: { conflictMessage?: string; resetEditingDraft?: boolean },
+    ) => {
+      const conflictMessage = options?.conflictMessage;
       setStatus("loading");
-      setErrorMessage(null);
+      if (!conflictMessage) {
+        setConflictRecoveryMessage(null);
+        setErrorMessage(null);
+      }
       try {
         // Fetch the shipment + its release history in parallel. The release
         // endpoint already returns totalReleased per event so the history table
@@ -120,11 +132,32 @@ export default function ShipmentDetailPage() {
         if (signal?.aborted) return;
         if (!detailResponse.ok) {
           setStatus("error");
-          setErrorMessage(detailResult?.error?.message ?? "Failed to load shipment.");
+          if (conflictMessage) {
+            setConflictRecoveryMessage(conflictMessage);
+            setErrorMessage(
+              `${conflictMessage} Your changes were not applied, and current values could not be loaded. Retry before editing again.`,
+            );
+          } else {
+            setErrorMessage(detailResult?.error?.message ?? "Failed to load shipment.");
+          }
           return;
         }
         setData(detailResult);
-        setDraftItems(detailResult.items ?? []);
+        const currentItems: ShipmentItemRow[] = detailResult.items ?? [];
+        setDraftItems(currentItems);
+        if (options?.resetEditingDraft) {
+          setReleasedInputs(
+            Object.fromEntries(
+              currentItems
+                .filter((item) => item.id > 0 && item.goodEmergence !== null)
+                .map((item) => [item.id, String(item.goodEmergence)]),
+            ),
+          );
+          setEditing(true);
+          setForceEditPrompted(false);
+          setPickerOpen(false);
+          tempIdCounter.current = 0;
+        }
 
         // Releases are non-essential — if they fail to load, surface the
         // shipment anyway and just leave the history empty.
@@ -143,11 +176,24 @@ export default function ShipmentDetailPage() {
         }
 
         setStatus("idle");
+        if (conflictMessage) {
+          setConflictRecoveryMessage(null);
+          setErrorMessage(
+            `${conflictMessage} Your changes were not applied. Current values have been loaded; review them and save again if needed.`,
+          );
+        }
       } catch (err) {
         if (signal?.aborted) return;
         if (err instanceof DOMException && err.name === "AbortError") return;
         setStatus("error");
-        setErrorMessage("Failed to load shipment.");
+        if (conflictMessage) {
+          setConflictRecoveryMessage(conflictMessage);
+          setErrorMessage(
+            `${conflictMessage} Your changes were not applied, and current values could not be loaded. Retry before editing again.`,
+          );
+        } else {
+          setErrorMessage("Failed to load shipment.");
+        }
       }
     },
     [shipmentId, tenantHeaders],
@@ -159,8 +205,28 @@ export default function ShipmentDetailPage() {
     return () => ac.abort();
   }, [loadShipment]);
 
+  const releasedDrafts = useMemo(
+    () => deriveManualReleasedDrafts(draftItems, releasedInputs),
+    [draftItems, releasedInputs],
+  );
+
+  const hasInvalidReleasedDraft = useMemo(
+    () => Object.values(releasedDrafts).some((draft) => draft.value === null),
+    [releasedDrafts],
+  );
+
+  const accountingItems = useMemo(() => {
+    if (!editing) return data?.items ?? [];
+    return draftItems.map((item) => {
+      const releasedDraft = releasedDrafts[item.id];
+      return releasedDraft?.value === null || releasedDraft?.value === undefined
+        ? item
+        : { ...item, goodEmergence: releasedDraft.value };
+    });
+  }, [data, draftItems, editing, releasedDrafts]);
+
   const totals = useMemo(() => {
-    const items = data?.items ?? [];
+    const items = accountingItems;
     const totalReceived = items.reduce((acc, item) => acc + item.numberReceived, 0);
     const totalLosses = items.reduce(
       (acc, item) =>
@@ -173,8 +239,10 @@ export default function ShipmentDetailPage() {
         item.poorEmergence,
       0,
     );
-    const totalReleased = computeShipmentReleasedTotal(items);
-    const remaining = items.reduce((acc, item) => acc + computeItemRemaining(item), 0);
+    const totalReleased = hasInvalidReleasedDraft ? null : computeShipmentReleasedTotal(items);
+    const remaining = hasInvalidReleasedDraft
+      ? null
+      : items.reduce((acc, item) => acc + computeItemRemaining(item), 0);
     return {
       totalReceived,
       totalLosses,
@@ -182,7 +250,7 @@ export default function ShipmentDetailPage() {
       remaining,
       isCompleted: items.length > 0 && remaining === 0,
     };
-  }, [data]);
+  }, [accountingItems, hasInvalidReleasedDraft]);
 
   const speciesAbortRef = useRef<AbortController | null>(null);
 
@@ -300,45 +368,15 @@ export default function ShipmentDetailPage() {
 
   const handleReleasedChange = useCallback((itemId: number, raw: string) => {
     setReleasedInputs((current) => ({ ...current, [itemId]: raw }));
-    setDraftItems((current) =>
-      current.map((item) => {
-        if (item.id !== itemId || item.goodEmergence === null) return item;
-        const maximum = Math.max(
-          0,
-          item.numberReceived -
-            item.emergedInTransit -
-            item.damagedInTransit -
-            item.diseasedInTransit -
-            item.parasite -
-            item.nonEmergence -
-            item.poorEmergence,
-        );
-        const parsed = parseNonNegativeQuantityInput(raw, maximum);
-        return parsed.ok ? { ...item, goodEmergence: parsed.value } : item;
-      }),
-    );
   }, []);
 
   const releasedErrors = useMemo(() => {
     const errors: Record<number, string | undefined> = {};
-    for (const item of draftItems) {
-      if (item.id <= 0 || item.goodEmergence === null) continue;
-      const maximum = Math.max(
-        0,
-        item.numberReceived -
-          item.emergedInTransit -
-          item.damagedInTransit -
-          item.diseasedInTransit -
-          item.parasite -
-          item.nonEmergence -
-          item.poorEmergence,
-      );
-      const raw = releasedInputs[item.id] ?? String(item.goodEmergence);
-      const parsed = parseNonNegativeQuantityInput(raw, maximum);
-      if (!parsed.ok) errors[item.id] = parsed.error;
+    for (const [itemId, draft] of Object.entries(releasedDrafts)) {
+      if (draft.error) errors[Number(itemId)] = draft.error;
     }
     return errors;
-  }, [draftItems, releasedInputs]);
+  }, [releasedDrafts]);
 
   const handleRemoveDraftItem = useCallback((itemId: number) => {
     setDraftItems((current) => current.filter((item) => item.id !== itemId));
@@ -366,11 +404,12 @@ export default function ShipmentDetailPage() {
         if (!orig) return false;
         return (
           (Object.keys(METRIC_TO_API) as MetricKey[]).some((k) => orig[k] !== draft[k]) ||
-          orig.goodEmergence !== draft.goodEmergence
+          releasedDrafts[draft.id]?.changed === true
         );
       })
       .map((draft) => {
         const orig = original.get(draft.id)!;
+        const releasedDraft = releasedDrafts[draft.id];
         return {
           id: draft.id,
           number_received: draft.numberReceived,
@@ -380,14 +419,10 @@ export default function ShipmentDetailPage() {
           parasite: draft.parasite,
           non_emergence: draft.nonEmergence,
           poor_emergence: draft.poorEmergence,
-          ...(orig.goodEmergence !== draft.goodEmergence &&
-          orig.goodEmergence !== null &&
-          draft.goodEmergence !== null
-            ? {
-                good_emergence: draft.goodEmergence,
-                expected_good_emergence: orig.goodEmergence,
-              }
+          ...(releasedDraft?.changed && releasedDraft.value !== null
+            ? { good_emergence: releasedDraft.value }
             : {}),
+          expected_item: buildExpectedShipmentItemSnapshot(orig),
         };
       });
 
@@ -406,7 +441,7 @@ export default function ShipmentDetailPage() {
 
     const deleteItems = data.items
       .filter((item) => !existingDraftIds.has(item.id))
-      .map((item) => item.id);
+      .map(buildShipmentItemDeletion);
 
     if (updateItems.length === 0 && addItems.length === 0 && deleteItems.length === 0) {
       setEditing(false);
@@ -433,7 +468,12 @@ export default function ShipmentDetailPage() {
         // number received") is more actionable than the generic top-level
         // message, so prefer it when present.
         const detailMessage: string | undefined = result?.error?.details?.[0]?.message;
-        setErrorMessage(detailMessage ?? result?.error?.message ?? "Unable to save changes.");
+        const message = detailMessage ?? result?.error?.message ?? "Unable to save changes.";
+        if (response.status === 409) {
+          await loadShipment(undefined, { conflictMessage: message, resetEditingDraft: true });
+        } else {
+          setErrorMessage(message);
+        }
         return;
       }
       setEditing(false);
@@ -489,6 +529,19 @@ export default function ShipmentDetailPage() {
     return (
       <div className="flex flex-col gap-4">
         <p className="text-destructive">{errorMessage ?? "Shipment not available."}</p>
+        {conflictRecoveryMessage && (
+          <Button
+            type="button"
+            onClick={() =>
+              void loadShipment(undefined, {
+                conflictMessage: conflictRecoveryMessage,
+                resetEditingDraft: true,
+              })
+            }
+          >
+            Retry loading current values
+          </Button>
+        )}
         <Button asChild variant="outline">
           <Link href={ROUTES.tenant.shipments(slug)}>
             <ArrowLeft className="size-4" />
@@ -543,13 +596,20 @@ export default function ShipmentDetailPage() {
           </CardHeader>
           <CardContent className="px-3">
             <div className="text-base font-semibold">
-              {totals.isCompleted ? "Completed" : `${totals.remaining} remaining`}
+              {hasInvalidReleasedDraft
+                ? "Invalid draft"
+                : totals.isCompleted
+                  ? "Completed"
+                  : `${totals.remaining} remaining`}
             </div>
           </CardContent>
         </Card>
         <SummaryCard label="Received" value={totals.totalReceived} />
         <SummaryCard label="Losses" value={totals.totalLosses} />
-        <SummaryCard label="Released" value={formatReleasedQuantity(totals.totalReleased)} />
+        <SummaryCard
+          label="Released"
+          value={hasInvalidReleasedDraft ? "—" : formatReleasedQuantity(totals.totalReleased)}
+        />
       </div>
 
       {errorMessage && (
@@ -583,7 +643,7 @@ export default function ShipmentDetailPage() {
               <Button variant="outline" onClick={handleCancelEditing} disabled={saving}>
                 Cancel
               </Button>
-              <Button onClick={handleSave} disabled={saving}>
+              <Button onClick={handleSave} disabled={saving || hasInvalidReleasedDraft}>
                 {saving ? "Saving…" : "Save changes"}
               </Button>
             </div>
@@ -596,6 +656,7 @@ export default function ShipmentDetailPage() {
             onMetricChange={handleMetricChange}
             releasedInputs={releasedInputs}
             releasedErrors={releasedErrors}
+            releasedDrafts={releasedDrafts}
             onReleasedChange={handleReleasedChange}
             onRemoveItem={handleRemoveDraftItem}
           />
@@ -658,8 +719,9 @@ export default function ShipmentDetailPage() {
           <AlertDialogHeader>
             <AlertDialogTitle>Edit shipment items?</AlertDialogTitle>
             <AlertDialogDescription>
-              This bypasses release tracking. Use it only when correcting data entry mistakes. Any
-              reduction below already-released quantities will be rejected.
+              This bypasses release tracking. Use it only when correcting data entry mistakes.
+              Released is an authoritative aggregate and can intentionally differ from release event
+              history. Current values are checked again when you save.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

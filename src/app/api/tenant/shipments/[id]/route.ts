@@ -93,8 +93,13 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
 
     return ok({ updated: true });
   } catch (error) {
-    if (error instanceof Error && error.message === SHIPMENT_ERRORS.CANNOT_DELETE_ITEM_IN_FLIGHT) {
-      return conflict("Cannot delete a shipment item that has in-flight records");
+    if (
+      error instanceof Error &&
+      error.message === SHIPMENT_ERRORS.CANNOT_DELETE_REFERENCED_SHIPMENT_ITEM
+    ) {
+      return conflict(
+        "Cannot delete a shipment item that is referenced by a release or release-associated loss.",
+      );
     }
 
     if (
@@ -104,8 +109,10 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
       return conflict("Released cannot exceed number received minus total losses");
     }
 
-    if (error instanceof Error && error.message === SHIPMENT_ERRORS.STALE_GOOD_EMERGENCE) {
-      return conflict("Released changed after this shipment was loaded. Reload and try again.");
+    if (error instanceof Error && error.message === SHIPMENT_ERRORS.STALE_SHIPMENT_ITEM) {
+      return conflict(
+        "Shipment item accounting changed after this shipment was loaded. Review the current values and try again.",
+      );
     }
 
     if (error instanceof Error && error.message === SHIPMENT_ERRORS.SHIPMENT_ITEM_NOT_FOUND) {

@@ -89,7 +89,18 @@ function createDeleteStub() {
 
 function updateItemPayload(
   overrides: Partial<NonNullable<UpdateShipmentBody["update_items"]>[number]> = {},
-) {
+  expectedGoodEmergence: number | null = 0,
+): NonNullable<UpdateShipmentBody["update_items"]>[number] {
+  const expected_item = overrides.expected_item ?? {
+    number_received: 10,
+    emerged_in_transit: 0,
+    damaged_in_transit: 0,
+    diseased_in_transit: 0,
+    parasite: 0,
+    non_emergence: 0,
+    poor_emergence: 0,
+    good_emergence: expectedGoodEmergence,
+  };
   return {
     id: 7,
     number_received: 10,
@@ -100,10 +111,79 @@ function updateItemPayload(
     non_emergence: 0,
     poor_emergence: 0,
     ...overrides,
+    expected_item,
   };
 }
 
-function buildItemUpdateTx(goodEmergence: number | null) {
+function expectedItemSnapshot(overrides: Record<string, unknown> = {}) {
+  return {
+    number_received: 10,
+    emerged_in_transit: 0,
+    damaged_in_transit: 0,
+    diseased_in_transit: 0,
+    parasite: 0,
+    non_emergence: 0,
+    poor_emergence: 0,
+    good_emergence: 0,
+    ...overrides,
+  };
+}
+
+function deleteItemPayload(
+  id = 7,
+  expectedOverrides: Record<string, unknown> = {},
+): NonNullable<UpdateShipmentBody["delete_items"]>[number] {
+  return {
+    id,
+    expected_item: expectedItemSnapshot(expectedOverrides),
+  };
+}
+
+function lockedItemRow(overrides: Record<string, unknown> = {}) {
+  return {
+    id: 7,
+    numberReceived: 10,
+    emergedInTransit: 0,
+    damagedInTransit: 0,
+    diseasedInTransit: 0,
+    parasite: 0,
+    nonEmergence: 0,
+    poorEmergence: 0,
+    goodEmergence: 0,
+    ...overrides,
+  };
+}
+
+function buildItemDeleteTx(
+  options: {
+    lockedRows?: Array<ReturnType<typeof lockedItemRow>>;
+    inFlightReferences?: Array<{ shipmentItemId: number }>;
+    lossReferences?: Array<{ shipmentItemId: number }>;
+    deletedRows?: Array<{ id: number }>;
+  } = {},
+) {
+  const lockedQuery = createLockableQuery(options.lockedRows ?? [lockedItemRow()]);
+  const deleteReturning = jest.fn().mockResolvedValue(options.deletedRows ?? [{ id: 7 }]);
+  const deleteWhere = jest.fn(() => ({ returning: deleteReturning }));
+  const tx = {
+    select: jest
+      .fn()
+      .mockImplementationOnce(() => createThenableQuery([{ id: 55 }]))
+      .mockImplementationOnce(() => lockedQuery)
+      .mockImplementationOnce(() => createThenableQuery(options.inFlightReferences ?? []))
+      .mockImplementationOnce(() => createThenableQuery(options.lossReferences ?? [])),
+    update: jest.fn(),
+    insert: jest.fn(),
+    delete: jest.fn(() => ({ where: deleteWhere })),
+  };
+
+  return { tx, lockedQuery, deleteReturning };
+}
+
+function buildItemUpdateTx(
+  goodEmergence: number | null,
+  lockedOverrides: Record<string, unknown> = {},
+) {
   const itemUpdateWhere = jest.fn().mockResolvedValue(undefined);
   const itemUpdateSet = jest.fn(() => ({ where: itemUpdateWhere }));
   const tx = {
@@ -115,7 +195,22 @@ function buildItemUpdateTx(goodEmergence: number | null) {
 
   tx.select
     .mockImplementationOnce(() => createThenableQuery([{ id: 55 }]))
-    .mockImplementationOnce(() => createLockableQuery([{ id: 7, goodEmergence }]));
+    .mockImplementationOnce(() =>
+      createLockableQuery([
+        {
+          id: 7,
+          numberReceived: 10,
+          emergedInTransit: 0,
+          damagedInTransit: 0,
+          diseasedInTransit: 0,
+          parasite: 0,
+          nonEmergence: 0,
+          poorEmergence: 0,
+          goodEmergence,
+          ...lockedOverrides,
+        },
+      ]),
+    );
 
   return { tx, itemUpdateSet };
 }
@@ -247,11 +342,14 @@ describe("shipment queries", () => {
     await expect(
       updateShipment(77, 55, {
         update_items: [
-          updateItemPayload({
-            number_received: 8,
-            emerged_in_transit: 2,
-            poor_emergence: 2,
-          }),
+          updateItemPayload(
+            {
+              number_received: 8,
+              emerged_in_transit: 2,
+              poor_emergence: 2,
+            },
+            5,
+          ),
         ],
       }),
     ).rejects.toThrow(SHIPMENT_ERRORS.GOOD_EMERGENCE_EXCEEDS_AVAILABLE);
@@ -263,7 +361,7 @@ describe("shipment queries", () => {
 
     await expect(
       updateShipment(77, 55, {
-        update_items: [updateItemPayload({ number_received: 5 })],
+        update_items: [updateItemPayload({ number_received: 5 }, 6)],
       }),
     ).rejects.toThrow(SHIPMENT_ERRORS.GOOD_EMERGENCE_EXCEEDS_AVAILABLE);
   });
@@ -274,7 +372,7 @@ describe("shipment queries", () => {
 
     await expect(
       updateShipment(77, 55, {
-        update_items: [updateItemPayload({ number_received: 5 })],
+        update_items: [updateItemPayload({ number_received: 5 }, 4)],
       }),
     ).resolves.toBe(true);
 
@@ -288,11 +386,14 @@ describe("shipment queries", () => {
     await expect(
       updateShipment(77, 55, {
         update_items: [
-          updateItemPayload({
-            number_received: 10,
-            emerged_in_transit: 1,
-            damaged_in_transit: 1,
-          }),
+          updateItemPayload(
+            {
+              number_received: 10,
+              emerged_in_transit: 1,
+              damaged_in_transit: 1,
+            },
+            8,
+          ),
         ],
       }),
     ).resolves.toBe(true);
@@ -312,7 +413,7 @@ describe("shipment queries", () => {
 
     await expect(
       updateShipment(77, 55, {
-        update_items: [updateItemPayload({ number_received: 5 })],
+        update_items: [updateItemPayload({ number_received: 5 }, null)],
       }),
     ).resolves.toBe(true);
 
@@ -348,7 +449,7 @@ describe("shipment queries", () => {
 
     await expect(
       updateShipment(77, 55, {
-        update_items: [updateItemPayload({ number_received: 9 })],
+        update_items: [updateItemPayload({ number_received: 9 }, 10)],
       }),
     ).rejects.toThrow(SHIPMENT_ERRORS.GOOD_EMERGENCE_EXCEEDS_AVAILABLE);
   });
@@ -374,17 +475,42 @@ describe("shipment queries", () => {
 
     await expect(
       updateShipment(77, 55, {
-        update_items: [
-          updateItemPayload({
-            good_emergence: 0,
-            expected_good_emergence: 8,
-          }),
-        ],
+        update_items: [updateItemPayload({ good_emergence: 0 }, 8)],
       }),
     ).resolves.toBe(true);
 
     expect(tx.select).toHaveBeenCalledTimes(2);
     expect(itemUpdateSet).toHaveBeenCalledWith(expect.objectContaining({ good_emergence: 0 }));
+  });
+
+  it("persists the reviewer reproduction after 50 becomes valid when Received rises from 40 to 100", async () => {
+    const { tx, itemUpdateSet } = buildItemUpdateTx(10, { numberReceived: 40 });
+    mockTransaction.mockImplementationOnce(async (callback) => callback(tx));
+
+    await expect(
+      updateShipment(77, 55, {
+        update_items: [
+          updateItemPayload({
+            number_received: 100,
+            good_emergence: 50,
+            expected_item: {
+              number_received: 40,
+              emerged_in_transit: 0,
+              damaged_in_transit: 0,
+              diseased_in_transit: 0,
+              parasite: 0,
+              non_emergence: 0,
+              poor_emergence: 0,
+              good_emergence: 10,
+            },
+          }),
+        ],
+      }),
+    ).resolves.toBe(true);
+
+    expect(itemUpdateSet).toHaveBeenCalledWith(
+      expect.objectContaining({ number_received: 100, good_emergence: 50 }),
+    );
   });
 
   it("rejects a stale numeric Released edit before writing", async () => {
@@ -393,16 +519,72 @@ describe("shipment queries", () => {
 
     await expect(
       updateShipment(77, 55, {
-        update_items: [
-          updateItemPayload({
-            good_emergence: 3,
-            expected_good_emergence: 8,
-          }),
-        ],
+        update_items: [updateItemPayload({ good_emergence: 3 }, 8)],
       }),
-    ).rejects.toThrow(SHIPMENT_ERRORS.STALE_GOOD_EMERGENCE);
+    ).rejects.toThrow(SHIPMENT_ERRORS.STALE_SHIPMENT_ITEM);
 
     expect(itemUpdateSet).not.toHaveBeenCalled();
+  });
+
+  it("rejects a stale Received or loss snapshot even when Released still matches", async () => {
+    const { tx, itemUpdateSet } = buildItemUpdateTx(5, { numberReceived: 11 });
+    mockTransaction.mockImplementationOnce(async (callback) => callback(tx));
+
+    await expect(
+      updateShipment(77, 55, {
+        update_items: [updateItemPayload({ poor_emergence: 1 }, 5)],
+      }),
+    ).rejects.toThrow(SHIPMENT_ERRORS.STALE_SHIPMENT_ITEM);
+
+    expect(itemUpdateSet).not.toHaveBeenCalled();
+  });
+
+  it("validates every locked snapshot before any header or item write", async () => {
+    const tx = {
+      select: jest
+        .fn()
+        .mockImplementationOnce(() => createThenableQuery([{ id: 55 }]))
+        .mockImplementationOnce(() =>
+          createLockableQuery([
+            {
+              id: 7,
+              numberReceived: 10,
+              emergedInTransit: 0,
+              damagedInTransit: 0,
+              diseasedInTransit: 0,
+              parasite: 0,
+              nonEmergence: 0,
+              poorEmergence: 0,
+              goodEmergence: 0,
+            },
+            {
+              id: 8,
+              numberReceived: 10,
+              emergedInTransit: 0,
+              damagedInTransit: 1,
+              diseasedInTransit: 0,
+              parasite: 0,
+              nonEmergence: 0,
+              poorEmergence: 0,
+              goodEmergence: 0,
+            },
+          ]),
+        ),
+      update: jest.fn(),
+    };
+    mockTransaction.mockImplementationOnce(async (callback) => callback(tx));
+
+    await expect(
+      updateShipment(77, 55, {
+        supplier_code: "SUP-2",
+        update_items: [
+          updateItemPayload({ number_received: 11 }),
+          updateItemPayload({ id: 8, number_received: 11 }),
+        ],
+      }),
+    ).rejects.toThrow(SHIPMENT_ERRORS.STALE_SHIPMENT_ITEM);
+
+    expect(tx.update).not.toHaveBeenCalled();
   });
 
   it("keeps historical NULL Released read-only", async () => {
@@ -411,14 +593,9 @@ describe("shipment queries", () => {
 
     await expect(
       updateShipment(77, 55, {
-        update_items: [
-          updateItemPayload({
-            good_emergence: 3,
-            expected_good_emergence: 0,
-          }),
-        ],
+        update_items: [updateItemPayload({ good_emergence: 3 }, null)],
       }),
-    ).rejects.toThrow(SHIPMENT_ERRORS.STALE_GOOD_EMERGENCE);
+    ).rejects.toThrow(SHIPMENT_ERRORS.STALE_SHIPMENT_ITEM);
 
     expect(itemUpdateSet).not.toHaveBeenCalled();
   });
@@ -437,6 +614,260 @@ describe("shipment queries", () => {
     ).rejects.toThrow(SHIPMENT_ERRORS.DUPLICATE_SHIPMENT_ITEM);
 
     expect(tx.select).toHaveBeenCalledTimes(1);
+  });
+
+  it("deletes a fresh persisted item after matching its complete snapshot", async () => {
+    const { tx, deleteReturning } = buildItemDeleteTx();
+    mockTransaction.mockImplementationOnce(async (callback) => callback(tx));
+
+    await expect(updateShipment(77, 55, { delete_items: [deleteItemPayload()] })).resolves.toBe(
+      true,
+    );
+
+    expect(tx.select).toHaveBeenCalledTimes(4);
+    expect(tx.update).not.toHaveBeenCalled();
+    expect(tx.insert).not.toHaveBeenCalled();
+    expect(deleteReturning).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["number_received", { numberReceived: 11 }],
+    ["emerged_in_transit", { emergedInTransit: 1 }],
+    ["damaged_in_transit", { damagedInTransit: 1 }],
+    ["diseased_in_transit", { diseasedInTransit: 1 }],
+    ["parasite", { parasite: 1 }],
+    ["non_emergence", { nonEmergence: 1 }],
+    ["poor_emergence", { poorEmergence: 1 }],
+    ["good_emergence", { goodEmergence: 1 }],
+  ])("rejects a deletion stale on %s before any write", async (_field, lockedOverrides) => {
+    const { tx } = buildItemDeleteTx({ lockedRows: [lockedItemRow(lockedOverrides)] });
+    mockTransaction.mockImplementationOnce(async (callback) => callback(tx));
+
+    await expect(updateShipment(77, 55, { delete_items: [deleteItemPayload()] })).rejects.toThrow(
+      SHIPMENT_ERRORS.STALE_SHIPMENT_ITEM,
+    );
+
+    expect(tx.update).not.toHaveBeenCalled();
+    expect(tx.insert).not.toHaveBeenCalled();
+    expect(tx.delete).not.toHaveBeenCalled();
+  });
+
+  it("matches a historical NULL deletion snapshot without treating it as zero", async () => {
+    const { tx } = buildItemDeleteTx({
+      lockedRows: [lockedItemRow({ goodEmergence: null })],
+    });
+    mockTransaction.mockImplementationOnce(async (callback) => callback(tx));
+
+    await expect(
+      updateShipment(77, 55, {
+        delete_items: [deleteItemPayload(7, { good_emergence: null })],
+      }),
+    ).resolves.toBe(true);
+  });
+
+  it("rejects a NULL-versus-zero deletion snapshot mismatch", async () => {
+    const { tx } = buildItemDeleteTx({
+      lockedRows: [lockedItemRow({ goodEmergence: null })],
+    });
+    mockTransaction.mockImplementationOnce(async (callback) => callback(tx));
+
+    await expect(updateShipment(77, 55, { delete_items: [deleteItemPayload()] })).rejects.toThrow(
+      SHIPMENT_ERRORS.STALE_SHIPMENT_ITEM,
+    );
+
+    expect(tx.delete).not.toHaveBeenCalled();
+  });
+
+  it("rejects a missing or foreign deletion target before any write", async () => {
+    const { tx } = buildItemDeleteTx({ lockedRows: [] });
+    mockTransaction.mockImplementationOnce(async (callback) => callback(tx));
+
+    await expect(
+      updateShipment(77, 55, { delete_items: [deleteItemPayload(999)] }),
+    ).rejects.toThrow(SHIPMENT_ERRORS.SHIPMENT_ITEM_NOT_FOUND);
+
+    expect(tx.update).not.toHaveBeenCalled();
+    expect(tx.insert).not.toHaveBeenCalled();
+    expect(tx.delete).not.toHaveBeenCalled();
+  });
+
+  it("rejects an in-flight reference before any write", async () => {
+    const { tx } = buildItemDeleteTx({ inFlightReferences: [{ shipmentItemId: 7 }] });
+    mockTransaction.mockImplementationOnce(async (callback) => callback(tx));
+
+    await expect(updateShipment(77, 55, { delete_items: [deleteItemPayload()] })).rejects.toThrow(
+      SHIPMENT_ERRORS.CANNOT_DELETE_REFERENCED_SHIPMENT_ITEM,
+    );
+
+    expect(tx.update).not.toHaveBeenCalled();
+    expect(tx.insert).not.toHaveBeenCalled();
+    expect(tx.delete).not.toHaveBeenCalled();
+  });
+
+  it("rejects an exclusively loss-associated release reference before any write", async () => {
+    const { tx } = buildItemDeleteTx({ lossReferences: [{ shipmentItemId: 7 }] });
+    mockTransaction.mockImplementationOnce(async (callback) => callback(tx));
+
+    await expect(updateShipment(77, 55, { delete_items: [deleteItemPayload()] })).rejects.toThrow(
+      SHIPMENT_ERRORS.CANNOT_DELETE_REFERENCED_SHIPMENT_ITEM,
+    );
+
+    expect(tx.update).not.toHaveBeenCalled();
+    expect(tx.insert).not.toHaveBeenCalled();
+    expect(tx.delete).not.toHaveBeenCalled();
+  });
+
+  it("performs no mixed-request write when a deletion has a release reference", async () => {
+    const { tx } = buildItemDeleteTx({ inFlightReferences: [{ shipmentItemId: 7 }] });
+    mockTransaction.mockImplementationOnce(async (callback) => callback(tx));
+
+    await expect(
+      updateShipment(77, 55, {
+        supplier_code: "SUP-2",
+        add_items: [
+          {
+            butterfly_species_id: 12,
+            number_received: 1,
+            emerged_in_transit: 0,
+            damaged_in_transit: 0,
+            diseased_in_transit: 0,
+            parasite: 0,
+            non_emergence: 0,
+            poor_emergence: 0,
+          },
+        ],
+        delete_items: [deleteItemPayload()],
+      }),
+    ).rejects.toThrow(SHIPMENT_ERRORS.CANNOT_DELETE_REFERENCED_SHIPMENT_ITEM);
+
+    expect(tx.update).not.toHaveBeenCalled();
+    expect(tx.insert).not.toHaveBeenCalled();
+    expect(tx.delete).not.toHaveBeenCalled();
+  });
+
+  it("validates a mixed request completely before header, update, add, or delete writes", async () => {
+    const lockedQuery = createLockableQuery([
+      lockedItemRow(),
+      lockedItemRow({ id: 8, damagedInTransit: 2 }),
+    ]);
+    const tx = {
+      select: jest
+        .fn()
+        .mockImplementationOnce(() => createThenableQuery([{ id: 55 }]))
+        .mockImplementationOnce(() => lockedQuery),
+      update: jest.fn(),
+      insert: jest.fn(),
+      delete: jest.fn(),
+    };
+    mockTransaction.mockImplementationOnce(async (callback) => callback(tx));
+
+    await expect(
+      updateShipment(77, 55, {
+        supplier_code: "SUP-2",
+        update_items: [updateItemPayload({ number_received: 11 })],
+        add_items: [
+          {
+            butterfly_species_id: 12,
+            number_received: 1,
+            emerged_in_transit: 0,
+            damaged_in_transit: 0,
+            diseased_in_transit: 0,
+            parasite: 0,
+            non_emergence: 0,
+            poor_emergence: 0,
+          },
+        ],
+        delete_items: [deleteItemPayload(8)],
+      }),
+    ).rejects.toThrow(SHIPMENT_ERRORS.STALE_SHIPMENT_ITEM);
+
+    expect(tx.update).not.toHaveBeenCalled();
+    expect(tx.insert).not.toHaveBeenCalled();
+    expect(tx.delete).not.toHaveBeenCalled();
+  });
+
+  it("locks the unique update/delete union in ascending ID order", async () => {
+    const lockedQuery = createLockableQuery([lockedItemRow({ id: 7 }), lockedItemRow({ id: 8 })]);
+    const deleteReturning = jest.fn().mockResolvedValue([{ id: 8 }]);
+    const tx = {
+      select: jest
+        .fn()
+        .mockImplementationOnce(() => createThenableQuery([{ id: 55 }]))
+        .mockImplementationOnce(() => lockedQuery)
+        .mockImplementationOnce(() => createThenableQuery([]))
+        .mockImplementationOnce(() => createThenableQuery([])),
+      update: jest.fn(() => ({ set: jest.fn(() => ({ where: jest.fn() })) })),
+      insert: jest.fn(),
+      delete: jest.fn(() => ({
+        where: jest.fn(() => ({ returning: deleteReturning })),
+      })),
+    };
+    mockTransaction.mockImplementationOnce(async (callback) => callback(tx));
+
+    await expect(
+      updateShipment(77, 55, {
+        update_items: [updateItemPayload({ id: 7 })],
+        delete_items: [deleteItemPayload(8)],
+      }),
+    ).resolves.toBe(true);
+
+    const condition = (lockedQuery.where.mock.calls as unknown[][])[0][0] as SQL;
+    expect(new PgDialect().sqlToQuery(condition).params).toEqual([77, 55, 7, 8]);
+    expect(lockedQuery.orderBy).toHaveBeenCalledTimes(1);
+    expect(lockedQuery.for).toHaveBeenCalledWith("update");
+  });
+
+  it("defensively rejects duplicate deletion IDs and update/delete overlap", async () => {
+    const tx = {
+      select: jest.fn(() => createThenableQuery([{ id: 55 }])),
+      update: jest.fn(),
+      insert: jest.fn(),
+      delete: jest.fn(),
+    };
+    mockTransaction.mockImplementationOnce(async (callback) => callback(tx));
+
+    await expect(
+      updateShipment(77, 55, {
+        delete_items: [deleteItemPayload(), deleteItemPayload()],
+      }),
+    ).rejects.toThrow(SHIPMENT_ERRORS.DUPLICATE_SHIPMENT_ITEM);
+    expect(tx.select).toHaveBeenCalledTimes(1);
+
+    jest.clearAllMocks();
+    mockTransaction.mockImplementationOnce(async (callback) => callback(tx));
+    await expect(
+      updateShipment(77, 55, {
+        update_items: [updateItemPayload()],
+        delete_items: [deleteItemPayload()],
+      }),
+    ).rejects.toThrow(SHIPMENT_ERRORS.DUPLICATE_SHIPMENT_ITEM);
+  });
+
+  it("maps only the two expected release-reference FK constraints", async () => {
+    mockTransaction.mockRejectedValueOnce({
+      code: "23503",
+      constraint_name: "fk_release_event_losses_shipment_item_institution",
+    });
+    await expect(updateShipment(77, 55, { supplier_code: "SUP-2" })).rejects.toThrow(
+      SHIPMENT_ERRORS.CANNOT_DELETE_REFERENCED_SHIPMENT_ITEM,
+    );
+
+    mockTransaction.mockRejectedValueOnce({
+      cause: {
+        code: "23503",
+        constraint_name: "fk_in_flight_shipment_item_institution",
+      },
+    });
+    await expect(updateShipment(77, 55, { supplier_code: "SUP-2" })).rejects.toThrow(
+      SHIPMENT_ERRORS.CANNOT_DELETE_REFERENCED_SHIPMENT_ITEM,
+    );
+
+    const unrelated = {
+      code: "23503",
+      constraint_name: "fk_unrelated_constraint",
+    };
+    mockTransaction.mockRejectedValueOnce(unrelated);
+    await expect(updateShipment(77, 55, { supplier_code: "SUP-2" })).rejects.toBe(unrelated);
   });
 
   describe("createShipment: good_emergence and transaction-executor support", () => {

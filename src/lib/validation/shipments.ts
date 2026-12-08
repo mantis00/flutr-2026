@@ -140,6 +140,19 @@ export type CreateShipmentBody = z.infer<typeof createShipmentBodySchema>;
  * ---------------------------
  */
 
+const shipmentItemExpectedSchema = z
+  .object({
+    number_received: z.number().int().min(0).max(POSTGRES_INTEGER_MAX),
+    emerged_in_transit: z.number().int().min(0).max(POSTGRES_INTEGER_MAX),
+    damaged_in_transit: z.number().int().min(0).max(POSTGRES_INTEGER_MAX),
+    diseased_in_transit: z.number().int().min(0).max(POSTGRES_INTEGER_MAX),
+    parasite: z.number().int().min(0).max(POSTGRES_INTEGER_MAX),
+    non_emergence: z.number().int().min(0).max(POSTGRES_INTEGER_MAX),
+    poor_emergence: z.number().int().min(0).max(POSTGRES_INTEGER_MAX),
+    good_emergence: z.number().int().min(0).max(POSTGRES_INTEGER_MAX).nullable(),
+  })
+  .strict();
+
 const shipmentItemUpdateSchema = z
   .object({
     id: z.number().int().positive(),
@@ -151,23 +164,20 @@ const shipmentItemUpdateSchema = z
     non_emergence: z.number().int().min(0),
     poor_emergence: z.number().int().min(0),
     good_emergence: z.number().int().min(0).max(POSTGRES_INTEGER_MAX).optional(),
-    expected_good_emergence: z.number().int().min(0).max(POSTGRES_INTEGER_MAX).optional(),
+    expected_item: shipmentItemExpectedSchema,
   })
   .strict()
   .superRefine((item, ctx) => {
     validateLossesWithinReceived(item, ctx);
 
-    const hasReleased = item.good_emergence !== undefined;
-    const hasExpected = item.expected_good_emergence !== undefined;
-    if (hasReleased !== hasExpected) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: "good_emergence and expected_good_emergence must be provided together",
-        path: [hasReleased ? "expected_good_emergence" : "good_emergence"],
-      });
-    }
-
-    if (hasReleased) {
+    if (item.good_emergence !== undefined) {
+      if (item.expected_item.good_emergence === null) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "Released cannot be manually set when the current value is unknown",
+          path: ["good_emergence"],
+        });
+      }
       const maximumReleased =
         item.number_received -
         item.emerged_in_transit -
@@ -194,6 +204,13 @@ const shipmentItemUpdateSchema = z
 
 const shipmentItemAddSchema = shipmentItemCreateSchema;
 
+const shipmentItemDeleteSchema = z
+  .object({
+    id: z.number().int().positive(),
+    expected_item: shipmentItemExpectedSchema,
+  })
+  .strict();
+
 /**
  * ---------------------------
  * Update Shipment
@@ -208,7 +225,7 @@ export const updateShipmentBodySchema = z
     arrival_date: shipmentDateOnlySchema.optional(),
     update_items: z.array(shipmentItemUpdateSchema).min(1).optional(),
     add_items: z.array(shipmentItemAddSchema).min(1).optional(),
-    delete_items: z.array(z.number().int().positive()).min(1).optional(),
+    delete_items: z.array(shipmentItemDeleteSchema).min(1).optional(),
   })
   .strict()
   .superRefine((data, ctx) => {
@@ -246,6 +263,25 @@ export const updateShipmentBodySchema = z
         });
       }
       seenUpdateIds.add(item.id);
+    }
+
+    const seenDeleteIds = new Set<number>();
+    for (const [index, item] of (data.delete_items ?? []).entries()) {
+      if (seenDeleteIds.has(item.id)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "Shipment item deletions must have unique IDs",
+          path: ["delete_items", index, "id"],
+        });
+      }
+      if (seenUpdateIds.has(item.id)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "A shipment item cannot be updated and deleted in the same request",
+          path: ["delete_items", index, "id"],
+        });
+      }
+      seenDeleteIds.add(item.id);
     }
   });
 

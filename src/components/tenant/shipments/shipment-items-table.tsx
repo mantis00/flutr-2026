@@ -29,6 +29,7 @@ import {
   formatReleasedQuantity,
   type ShipmentItemRow,
 } from "./types";
+import type { ManualReleasedDraft } from "./manual-released-draft";
 
 type LossField =
   | "emergedInTransit"
@@ -58,10 +59,9 @@ const METRIC_COLUMNS: MetricColumn[] = [
 
 /**
  * Loss columns that must satisfy
- * `sum(losses) + max(inFlightQuantity, goodEmergence ?? 0) ≤ numberReceived`
- * server-side. Mirroring both independent constraints client-side gives
- * better feedback (we clamp at the cap) and matches the composer's
- * per-species behavior.
+ * `sum(losses) + (goodEmergence ?? 0) ≤ numberReceived` server-side.
+ * Good Emergence is the authoritative shipment-accounting reserve; event
+ * history may intentionally differ and is not a second metric-edit floor.
  */
 const LOSS_FIELDS: LossField[] = [
   "emergedInTransit",
@@ -80,6 +80,7 @@ interface ShipmentItemsTableProps {
   onMetricChange?: (itemId: number, field: MetricKey, value: number) => void;
   releasedInputs?: Record<number, string>;
   releasedErrors?: Record<number, string | undefined>;
+  releasedDrafts?: Record<number, ManualReleasedDraft>;
   onReleasedChange?: (itemId: number, value: string) => void;
   /** Called when editing mode is on and the user wants to remove an item. */
   onRemoveItem?: (itemId: number) => void;
@@ -88,8 +89,7 @@ interface ShipmentItemsTableProps {
 /**
  * Per-column maximum in edit mode.
  *
- * - `numberReceived` cannot drop below the stricter of event-backed physical
- *   inventory and aggregate Released, plus `sum(losses)`.
+ * - `numberReceived` cannot drop below aggregate Released plus `sum(losses)`.
  * - Individual loss columns cannot push the total losses past
  *   `numberReceived - reserved`. Clamping at this cap gives the user immediate
  *   feedback instead of a server error after Save.
@@ -121,6 +121,7 @@ export function ShipmentItemsTable({
   onMetricChange,
   releasedInputs = {},
   releasedErrors = {},
+  releasedDrafts = {},
   onReleasedChange,
   onRemoveItem,
 }: ShipmentItemsTableProps) {
@@ -164,7 +165,15 @@ export function ShipmentItemsTable({
         ) : (
           <ul className="grid gap-4">
             {search.results.map((item) => {
-              const remaining = computeItemRemaining(item);
+              const releasedDraft = editing ? releasedDrafts[item.id] : undefined;
+              const remaining = releasedDraft
+                ? releasedDraft.remaining
+                : computeItemRemaining(item);
+              const releasedDisplay = releasedDraft
+                ? releasedDraft.value === null
+                  ? "Invalid"
+                  : String(releasedDraft.value)
+                : formatReleasedQuantity(item.goodEmergence);
               return (
                 <li
                   key={item.id}
@@ -200,9 +209,7 @@ export function ShipmentItemsTable({
                     <dl className="order-last col-span-3 flex gap-2 @lg:order-none @lg:col-span-1">
                       <div className="bg-muted min-w-16 rounded-md px-3 py-1.5 text-center">
                         <dt className="text-muted-foreground text-xs font-medium">Released</dt>
-                        <dd className="text-lg leading-tight font-semibold">
-                          {formatReleasedQuantity(item.goodEmergence)}
-                        </dd>
+                        <dd className="text-lg leading-tight font-semibold">{releasedDisplay}</dd>
                       </div>
                       <div
                         className={cn(
@@ -221,7 +228,9 @@ export function ShipmentItemsTable({
                           Remaining
                         </dt>
                         <dd className="text-lg leading-tight font-semibold">
-                          {remaining === 0 ? (
+                          {remaining === null ? (
+                            "—"
+                          ) : remaining === 0 ? (
                             <span className="inline-flex items-center gap-1">
                               <CheckCircle2 className="size-4" aria-hidden="true" />
                               <span>0</span>
@@ -260,12 +269,19 @@ export function ShipmentItemsTable({
                         <div className="text-xs font-medium">Released</div>
                         {item.id > 0 && item.goodEmergence !== null ? (
                           <ReleasedStepper
-                            value={releasedInputs[item.id] ?? String(item.goodEmergence)}
-                            maximum={Math.max(
-                              0,
-                              item.numberReceived -
-                                LOSS_FIELDS.reduce((total, field) => total + item[field], 0),
-                            )}
+                            value={
+                              releasedDraft?.raw ??
+                              releasedInputs[item.id] ??
+                              String(item.goodEmergence)
+                            }
+                            maximum={
+                              releasedDraft?.maximum ??
+                              Math.max(
+                                0,
+                                item.numberReceived -
+                                  LOSS_FIELDS.reduce((total, field) => total + item[field], 0),
+                              )
+                            }
                             error={releasedErrors[item.id]}
                             ariaLabel={`Released for ${item.commonName}`}
                             onChange={(next) => onReleasedChange?.(item.id, next)}
@@ -320,7 +336,7 @@ export function ShipmentItemsTable({
             <AlertDialogTitle>Remove this species from the shipment?</AlertDialogTitle>
             <AlertDialogDescription>
               {pendingDelete
-                ? `${pendingDelete.commonName} (${pendingDelete.scientificName}) will be removed when you save changes. Items that already have released butterflies cannot be removed.`
+                ? `${pendingDelete.commonName} (${pendingDelete.scientificName}) will be removed when you save changes. Items referenced by a release or release-associated loss cannot be removed.`
                 : null}
             </AlertDialogDescription>
           </AlertDialogHeader>

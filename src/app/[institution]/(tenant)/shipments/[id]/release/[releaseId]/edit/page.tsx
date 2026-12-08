@@ -62,6 +62,7 @@ export default function EditReleasePage() {
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [pendingClamp, setPendingClamp] = useState<ReleaseAggregateAdjustment[] | null>(null);
+  const [conflictRecoveryMessage, setConflictRecoveryMessage] = useState<string | null>(null);
 
   const tenantHeaders = useMemo(() => ({ "x-tenant-slug": slug }), [slug]);
   const detailHref = ROUTES.tenant.shipmentById(slug, shipmentId);
@@ -69,20 +70,35 @@ export default function EditReleasePage() {
 
   const handleGoBack = () => router.back();
 
-  useEffect(() => {
-    const ac = new AbortController();
-    void (async () => {
+  const loadRelease = useCallback(
+    async (signal?: AbortSignal, conflictMessage?: string) => {
       setStatus("loading");
-      setErrorMessage(null);
+      if (!conflictMessage) {
+        setConflictRecoveryMessage(null);
+        setErrorMessage(null);
+      }
+
+      const fail = (message: string) => {
+        setStatus("error");
+        if (conflictMessage) {
+          setConflictRecoveryMessage(conflictMessage);
+          setErrorMessage(
+            `${conflictMessage} Your changes were not applied, and current values could not be loaded. Retry before editing again.`,
+          );
+        } else {
+          setErrorMessage(message);
+        }
+      };
+
       try {
         const releaseRes = await fetch(`/api/tenant/releases/${releaseId}`, {
           headers: tenantHeaders,
-          signal: ac.signal,
+          signal,
         });
         const releaseJson = await releaseRes.json().catch(() => null);
+        if (signal?.aborted) return;
         if (!releaseRes.ok) {
-          setStatus("error");
-          setErrorMessage(releaseJson?.error?.message ?? "Failed to load release.");
+          fail(releaseJson?.error?.message ?? "Failed to load release.");
           return;
         }
 
@@ -90,19 +106,18 @@ export default function EditReleasePage() {
         // The API already enforces tenant scoping, but mismatched ids would be
         // a bug worth surfacing rather than silently editing the wrong row.
         if (releaseJson.event.shipmentId !== shipmentId) {
-          setStatus("error");
-          setErrorMessage("This release does not belong to that shipment.");
+          fail("This release does not belong to that shipment.");
           return;
         }
 
         const shRes = await fetch(`/api/tenant/shipments/${shipmentId}`, {
           headers: tenantHeaders,
-          signal: ac.signal,
+          signal,
         });
         const shJson = await shRes.json().catch(() => null);
+        if (signal?.aborted) return;
         if (!shRes.ok) {
-          setStatus("error");
-          setErrorMessage(shJson?.error?.message ?? "Failed to load shipment.");
+          fail(shJson?.error?.message ?? "Failed to load shipment.");
           return;
         }
 
@@ -129,16 +144,29 @@ export default function EditReleasePage() {
         setOriginalReleaseValues(initialReleaseValues);
         setLossValues(initialLossValues);
         setOriginalLossValues(initialLossValues);
+        setPendingClamp(null);
+        setDeleteOpen(false);
         setStatus("idle");
+        if (conflictMessage) {
+          setConflictRecoveryMessage(null);
+          setErrorMessage(
+            `${conflictMessage} Your changes were not applied. Current values have been loaded; review them and save again if needed.`,
+          );
+        }
       } catch (err) {
-        if (ac.signal.aborted) return;
+        if (signal?.aborted) return;
         if (err instanceof DOMException && err.name === "AbortError") return;
-        setStatus("error");
-        setErrorMessage("Failed to load release.");
+        fail("Failed to load release.");
       }
-    })();
+    },
+    [releaseId, shipmentId, tenantHeaders],
+  );
+
+  useEffect(() => {
+    const ac = new AbortController();
+    void loadRelease(ac.signal);
     return () => ac.abort();
-  }, [releaseId, shipmentId, tenantHeaders]);
+  }, [loadRelease]);
 
   const handleReleaseChange = useCallback((itemId: number, quantity: number) => {
     setReleaseValues((current) => ({ ...current, [itemId]: quantity }));
@@ -322,8 +350,12 @@ export default function EditReleasePage() {
       });
       const result = await response.json().catch(() => null);
       if (!response.ok) {
-        setErrorMessage(result?.error?.message ?? "Unable to update release.");
-        if (response.status === 409) window.location.reload();
+        const message = result?.error?.message ?? "Unable to update release.";
+        if (response.status === 409) {
+          await loadRelease(undefined, message);
+        } else {
+          setErrorMessage(message);
+        }
         return;
       }
       router.push(detailHref);
@@ -413,11 +445,11 @@ export default function EditReleasePage() {
       const result = await response.json().catch(() => null);
       if (!response.ok) {
         if (response.status === 409) {
-          setErrorMessage(
+          await loadRelease(
+            undefined,
             result?.error?.message ??
-              "Delete Release could not be completed because undo would reduce shipment loss totals below zero. Adjust shipment totals first, then retry.",
+              "Delete Release could not be completed because current shipment accounting has changed.",
           );
-          window.location.reload();
           return;
         }
         setErrorMessage(result?.error?.message ?? "Unable to delete release.");
@@ -457,6 +489,14 @@ export default function EditReleasePage() {
     return (
       <div className="flex flex-col gap-4">
         <p className="text-destructive">{errorMessage ?? "Release not available."}</p>
+        {conflictRecoveryMessage && (
+          <Button
+            type="button"
+            onClick={() => void loadRelease(undefined, conflictRecoveryMessage)}
+          >
+            Retry loading current values
+          </Button>
+        )}
         <Button variant="outline" onClick={handleGoBack}>
           <ArrowLeft className="size-4" />
           Back
@@ -546,7 +586,12 @@ export default function EditReleasePage() {
         </div>
       </div>
 
-      <AlertDialog open={deleteOpen} onOpenChange={setDeleteOpen}>
+      <AlertDialog
+        open={deleteOpen}
+        onOpenChange={(open) => {
+          if (!deleting) setDeleteOpen(open);
+        }}
+      >
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>Delete this release?</AlertDialogTitle>
@@ -603,8 +648,8 @@ export default function EditReleasePage() {
             </div>
           )}
           <AlertDialogFooter>
-            <AlertDialogCancel disabled={deleting}>Cancel</AlertDialogCancel>
-            <AlertDialogAction onClick={handleDeleteRelease} disabled={deleting}>
+            <AlertDialogCancel disabled={deleting || saving}>Cancel</AlertDialogCancel>
+            <AlertDialogAction onClick={handleDeleteRelease} disabled={deleting || saving}>
               {deleting ? "Deleting…" : "Delete Release"}
             </AlertDialogAction>
           </AlertDialogFooter>
@@ -663,8 +708,9 @@ export default function EditReleasePage() {
               })}
           </ul>
           <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogCancel disabled={saving || deleting}>Cancel</AlertDialogCancel>
             <AlertDialogAction
+              disabled={saving || deleting}
               onClick={() => {
                 if (!pendingClamp) return;
                 const confirmations = confirmationsFor(pendingClamp);

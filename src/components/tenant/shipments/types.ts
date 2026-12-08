@@ -98,7 +98,18 @@ export type ReleaseEventDetail = {
   }[];
 };
 
-function computeGrossAvailable(item: ShipmentItemRow): number {
+export function computeItemMaximumReleased(
+  item: Pick<
+    ShipmentItemRow,
+    | "numberReceived"
+    | "emergedInTransit"
+    | "damagedInTransit"
+    | "diseasedInTransit"
+    | "parasite"
+    | "nonEmergence"
+    | "poorEmergence"
+  >,
+): number {
   return (
     item.numberReceived -
     item.emergedInTransit -
@@ -158,7 +169,7 @@ export function computeItemEditReserve(
  */
 export function computeItemRemaining(item: ShipmentItemRow): number {
   if (item.goodEmergence === null) return 0;
-  return Math.max(0, computeGrossAvailable(item) - item.goodEmergence);
+  return Math.max(0, computeItemMaximumReleased(item) - item.goodEmergence);
 }
 
 /**
@@ -173,7 +184,7 @@ export function computeItemRemaining(item: ShipmentItemRow): number {
  * release-quantity change against them (`GOOD_EMERGENCE_UNTRACKED`).
  */
 export function computeItemReleaseCap(item: ShipmentItemRow): number {
-  return Math.max(0, computeGrossAvailable(item) - (item.goodEmergence ?? 0));
+  return Math.max(0, computeItemMaximumReleased(item) - (item.goodEmergence ?? 0));
 }
 
 /**
