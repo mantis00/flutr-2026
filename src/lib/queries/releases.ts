@@ -1,5 +1,9 @@
 import { and, asc, count, desc, eq, inArray, sql } from "drizzle-orm";
 
+import {
+  RELEASE_CLAMP_CONFIRMATION_REQUIRED_MESSAGE,
+  RELEASE_STALE_STATE_MESSAGE,
+} from "@/lib/conflict-messages";
 import { db } from "@/lib/db";
 import { utcStartOfDay } from "@/lib/date-only";
 import {
@@ -47,8 +51,8 @@ export const RELEASE_ERRORS = {
     "This shipment item's Released total is historically untracked (NULL) and cannot be modified by a release operation",
   GOOD_EMERGENCE_UNDERFLOW:
     "Release would reduce good emergence below zero; adjust release quantities or shipment totals first",
-  STALE_RELEASE_STATE: "Release data changed; reload before trying again",
-  CLAMP_CONFIRMATION_REQUIRED: "Confirm the exact Released adjustment before changing this release",
+  STALE_RELEASE_STATE: RELEASE_STALE_STATE_MESSAGE,
+  CLAMP_CONFIRMATION_REQUIRED: RELEASE_CLAMP_CONFIRMATION_REQUIRED_MESSAGE,
   INVALID_RELEASE_DATE: "Release date is invalid",
   RELEASE_DATE_BEFORE_ARRIVAL: "Release date cannot be before the shipment's arrival date",
   RELEASE_DATE_IN_FUTURE: "Release date cannot be in the future",

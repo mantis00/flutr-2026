@@ -276,6 +276,16 @@ export async function getShipmentWithItems(institutionId: number, shipmentId: nu
       inFlightQuantity: sql<number>`coalesce(sum(${in_flight.quantity}), 0)::int`.as(
         "in_flight_quantity",
       ),
+
+      // Mirrors updateShipment's deletion precheck so the UI can explain, before
+      // Save, that an item cannot be removed: any `in_flight` row (joined above)
+      // or any release-attributed loss row, both scoped to this institution.
+      // Display-only; the server precheck and FKs stay authoritative.
+      hasReleaseReference: sql<boolean>`(count(${in_flight.id}) > 0 or exists (
+        select 1 from ${release_event_losses}
+        where ${release_event_losses.shipment_item_id} = ${shipment_items.id}
+          and ${release_event_losses.institution_id} = ${shipment_items.institution_id}
+      ))`.as("has_release_reference"),
     })
     .from(shipment_items)
     .leftJoin(butterfly_species, eq(shipment_items.butterfly_species_id, butterfly_species.id))

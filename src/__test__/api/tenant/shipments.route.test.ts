@@ -45,6 +45,10 @@ import {
   DELETE as deleteShipmentById,
 } from "@/app/api/tenant/shipments/[id]/route";
 import { GET as getShipmentReleases } from "@/app/api/tenant/shipments/[id]/releases/route";
+import {
+  SHIPMENT_ITEM_REFERENCED_MESSAGE,
+  SHIPMENT_ITEMS_CHANGED_MESSAGE,
+} from "@/lib/conflict-messages";
 
 const mockGetTenantShipments = getTenantShipments as jest.Mock;
 const mockCreateTenantShipment = createTenantShipment as jest.Mock;
@@ -653,7 +657,11 @@ describe("Shipments API", () => {
         routeContext("999"),
       ))!;
       expect(response.status).toBe(404);
-      expect((await response.json()).error.code).toBe("NOT_FOUND");
+      const body = await response.json();
+      expect(body.error.code).toBe("NOT_FOUND");
+      // A missing shipment stays a genuine 404; only item-level snapshot
+      // failures inside an in-tenant shipment become a 409.
+      expect(body.error.message).toBe("Shipment not found");
     });
 
     it("returns an actionable 409 for any release-referenced shipment item", async () => {
@@ -674,7 +682,7 @@ describe("Shipments API", () => {
       expect(response.status).toBe(409);
       const body = await response.json();
       expect(body.error.code).toBe("CONFLICT");
-      expect(body.error.message).toContain("release-associated loss");
+      expect(body.error.message).toBe(SHIPMENT_ITEM_REFERENCED_MESSAGE);
     });
 
     it("passes a complete persisted deletion snapshot to the service", async () => {
@@ -742,7 +750,7 @@ describe("Shipments API", () => {
       expect(mockUpdateTenantShipment).not.toHaveBeenCalled();
     });
 
-    it("returns 404 when a deletion references a missing or foreign shipment item", async () => {
+    it("returns the stale-item 409 when a deletion references a missing or foreign shipment item", async () => {
       mockUpdateTenantShipment.mockRejectedValueOnce(new Error("SHIPMENT_ITEM_NOT_FOUND"));
 
       const response = (await patchShipmentById(
@@ -756,8 +764,29 @@ describe("Shipments API", () => {
         routeContext("7"),
       ))!;
 
-      expect(response.status).toBe(404);
-      expect((await response.json()).error.code).toBe("NOT_FOUND");
+      expect(response.status).toBe(409);
+      const body = await response.json();
+      expect(body.error.code).toBe("CONFLICT");
+      expect(body.error.message).toBe(SHIPMENT_ITEMS_CHANGED_MESSAGE);
+    });
+
+    it("gives a missing item and a stale snapshot the identical response (no disclosure)", async () => {
+      const send = async (serviceError: string) => {
+        mockUpdateTenantShipment.mockRejectedValueOnce(new Error(serviceError));
+        const response = (await patchShipmentById(
+          makePatchRequest(
+            "7",
+            { delete_items: [{ id: 999, expected_item: expectedShipmentItem() }] },
+            SLUG,
+          ),
+          routeContext("7"),
+        ))!;
+        return { status: response.status, body: await response.json() };
+      };
+
+      const missing = await send("SHIPMENT_ITEM_NOT_FOUND");
+      const stale = await send("STALE_SHIPMENT_ITEM");
+      expect(missing).toEqual(stale);
     });
 
     it("returns 409 for a stale shipment item snapshot", async () => {
@@ -787,7 +816,11 @@ describe("Shipments API", () => {
         routeContext("7"),
       ))!;
       expect(response.status).toBe(409);
-      expect((await response.json()).error.code).toBe("CONFLICT");
+      const body = await response.json();
+      expect(body.error.code).toBe("CONFLICT");
+      expect(body.error.message).toBe(SHIPMENT_ITEMS_CHANGED_MESSAGE);
+      // Recovery has already reloaded current values by the time this is shown.
+      expect(body.error.message).not.toMatch(/reload/i);
     });
 
     it("passes a numeric Released edit and complete expected snapshot to the service", async () => {
@@ -895,7 +928,7 @@ describe("Shipments API", () => {
       expect(body.error.message).toBe("Released cannot exceed number received minus total losses");
     });
 
-    it("returns 404 when update_items references an item not in this shipment", async () => {
+    it("returns the stale-item 409 when update_items references an item not in this shipment", async () => {
       mockUpdateTenantShipment.mockRejectedValueOnce(new Error("SHIPMENT_ITEM_NOT_FOUND"));
 
       const response = (await patchShipmentById(
@@ -920,8 +953,10 @@ describe("Shipments API", () => {
         ),
         routeContext("7"),
       ))!;
-      expect(response.status).toBe(404);
-      expect((await response.json()).error.code).toBe("NOT_FOUND");
+      expect(response.status).toBe(409);
+      const body = await response.json();
+      expect(body.error.code).toBe("CONFLICT");
+      expect(body.error.message).toBe(SHIPMENT_ITEMS_CHANGED_MESSAGE);
     });
 
     it("returns 200 on successful update", async () => {

@@ -38,6 +38,11 @@ import {
   computeReleaseEditBounds,
   ZERO_RELEASE_EDIT_LOSSES,
 } from "@/components/tenant/releases/release-edit-capacity";
+import {
+  buildConflictRecoveryMessage,
+  buildMissingResourceMessage,
+  type ConflictRecoveryContext,
+} from "@/components/tenant/shipments/conflict-recovery-message";
 import type {
   ReleaseEventDetail,
   ShipmentDetailResponse,
@@ -62,7 +67,7 @@ export default function EditReleasePage() {
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [pendingClamp, setPendingClamp] = useState<ReleaseAggregateAdjustment[] | null>(null);
-  const [conflictRecoveryMessage, setConflictRecoveryMessage] = useState<string | null>(null);
+  const [pendingRecovery, setPendingRecovery] = useState<ConflictRecoveryContext | null>(null);
 
   const tenantHeaders = useMemo(() => ({ "x-tenant-slug": slug }), [slug]);
   const detailHref = ROUTES.tenant.shipmentById(slug, shipmentId);
@@ -71,19 +76,31 @@ export default function EditReleasePage() {
   const handleGoBack = () => router.back();
 
   const loadRelease = useCallback(
-    async (signal?: AbortSignal, conflictMessage?: string) => {
+    async (signal?: AbortSignal, recovery?: ConflictRecoveryContext) => {
       setStatus("loading");
-      if (!conflictMessage) {
-        setConflictRecoveryMessage(null);
+      if (!recovery) {
+        setPendingRecovery(null);
         setErrorMessage(null);
       }
 
-      const fail = (message: string) => {
+      // `missing`: the release (or its shipment) no longer exists, so a retry
+      // cannot succeed and none is offered. Otherwise a failed recovery reload
+      // keeps its context for an explicit retry; nothing retries the mutation.
+      const fail = (message: string, missing = false) => {
         setStatus("error");
-        if (conflictMessage) {
-          setConflictRecoveryMessage(conflictMessage);
+        if (recovery && missing) {
+          setPendingRecovery(null);
           setErrorMessage(
-            `${conflictMessage} Your changes were not applied, and current values could not be loaded. Retry before editing again.`,
+            buildMissingResourceMessage({ entity: "release", action: recovery.action }),
+          );
+        } else if (recovery) {
+          setPendingRecovery(recovery);
+          setErrorMessage(
+            buildConflictRecoveryMessage({
+              entity: "release",
+              ...recovery,
+              outcome: "reload-failed",
+            }),
           );
         } else {
           setErrorMessage(message);
@@ -98,7 +115,7 @@ export default function EditReleasePage() {
         const releaseJson = await releaseRes.json().catch(() => null);
         if (signal?.aborted) return;
         if (!releaseRes.ok) {
-          fail(releaseJson?.error?.message ?? "Failed to load release.");
+          fail(releaseJson?.error?.message ?? "Failed to load release.", releaseRes.status === 404);
           return;
         }
 
@@ -117,7 +134,7 @@ export default function EditReleasePage() {
         const shJson = await shRes.json().catch(() => null);
         if (signal?.aborted) return;
         if (!shRes.ok) {
-          fail(shJson?.error?.message ?? "Failed to load shipment.");
+          fail(shJson?.error?.message ?? "Failed to load shipment.", shRes.status === 404);
           return;
         }
 
@@ -147,10 +164,10 @@ export default function EditReleasePage() {
         setPendingClamp(null);
         setDeleteOpen(false);
         setStatus("idle");
-        if (conflictMessage) {
-          setConflictRecoveryMessage(null);
+        if (recovery) {
+          setPendingRecovery(null);
           setErrorMessage(
-            `${conflictMessage} Your changes were not applied. Current values have been loaded; review them and save again if needed.`,
+            buildConflictRecoveryMessage({ entity: "release", ...recovery, outcome: "recovered" }),
           );
         }
       } catch (err) {
@@ -351,8 +368,10 @@ export default function EditReleasePage() {
       const result = await response.json().catch(() => null);
       if (!response.ok) {
         const message = result?.error?.message ?? "Unable to update release.";
-        if (response.status === 409) {
-          await loadRelease(undefined, message);
+        // 409: the release or its shipment changed. 404: either may be gone.
+        // Reload authoritative values; the reload decides recovered vs. missing.
+        if (response.status === 409 || response.status === 404) {
+          await loadRelease(undefined, { action: "save", serverMessage: result?.error?.message });
         } else {
           setErrorMessage(message);
         }
@@ -444,12 +463,8 @@ export default function EditReleasePage() {
       });
       const result = await response.json().catch(() => null);
       if (!response.ok) {
-        if (response.status === 409) {
-          await loadRelease(
-            undefined,
-            result?.error?.message ??
-              "Delete Release could not be completed because current shipment accounting has changed.",
-          );
+        if (response.status === 409 || response.status === 404) {
+          await loadRelease(undefined, { action: "delete", serverMessage: result?.error?.message });
           return;
         }
         setErrorMessage(result?.error?.message ?? "Unable to delete release.");
@@ -488,12 +503,11 @@ export default function EditReleasePage() {
   if (status === "error" || !release || !shipment) {
     return (
       <div className="flex flex-col gap-4">
-        <p className="text-destructive">{errorMessage ?? "Release not available."}</p>
-        {conflictRecoveryMessage && (
-          <Button
-            type="button"
-            onClick={() => void loadRelease(undefined, conflictRecoveryMessage)}
-          >
+        <p className="text-destructive" role="alert">
+          {errorMessage ?? "Release not available."}
+        </p>
+        {pendingRecovery && (
+          <Button type="button" onClick={() => void loadRelease(undefined, pendingRecovery)}>
             Retry loading current values
           </Button>
         )}

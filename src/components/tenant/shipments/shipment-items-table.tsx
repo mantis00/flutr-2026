@@ -16,6 +16,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   SpeciesSearchToolbar,
   type SpeciesFilters,
@@ -27,6 +28,8 @@ import {
   computeItemEditReserve,
   computeItemRemaining,
   formatReleasedQuantity,
+  isShipmentItemRemovalBlocked,
+  SHIPMENT_ITEM_REMOVAL_BLOCKED_REASON,
   type ShipmentItemRow,
 } from "./types";
 import type { ManualReleasedDraft } from "./manual-released-draft";
@@ -141,219 +144,256 @@ export function ShipmentItemsTable({
   const search = useSpeciesSearch<ItemSpeciesItem>({ items: adapted, pageSize: items.length || 1 });
 
   const [pendingDelete, setPendingDelete] = useState<ShipmentItemRow | null>(null);
+  // Which blocked Remove control is showing its reason (hover, focus, or tap).
+  const [blockedReasonOpenId, setBlockedReasonOpenId] = useState<number | null>(null);
+  const removalReasonIdPrefix = useId();
 
   return (
-    <div className="space-y-4">
-      <SpeciesSearchToolbar
-        query={search.query}
-        sortField={search.sortField}
-        sortDirection={search.sortDirection}
-        filters={{ families: search.activeFamilies }}
-        families={search.families}
-        onQueryChange={search.setQuery}
-        onSortChange={search.setSort}
-        onFiltersChange={(filters: SpeciesFilters) => search.setActiveFamilies(filters.families)}
-        onReset={search.resetAll}
-      />
+    <TooltipProvider>
+      <div className="space-y-4">
+        <SpeciesSearchToolbar
+          query={search.query}
+          sortField={search.sortField}
+          sortDirection={search.sortDirection}
+          filters={{ families: search.activeFamilies }}
+          families={search.families}
+          onQueryChange={search.setQuery}
+          onSortChange={search.setSort}
+          onFiltersChange={(filters: SpeciesFilters) => search.setActiveFamilies(filters.families)}
+          onReset={search.resetAll}
+        />
 
-      {/* One wrapping card per species (mirrors the add-shipment form). */}
-      <div>
-        {search.results.length === 0 ? (
-          <p className="text-muted-foreground py-6 text-center text-sm">
-            No species in this shipment.
-          </p>
-        ) : (
-          <ul className="grid gap-4">
-            {search.results.map((item) => {
-              const releasedDraft = editing ? releasedDrafts[item.id] : undefined;
-              const remaining = releasedDraft
-                ? releasedDraft.remaining
-                : computeItemRemaining(item);
-              const releasedDisplay = releasedDraft
-                ? releasedDraft.value === null
-                  ? "Invalid"
-                  : String(releasedDraft.value)
-                : formatReleasedQuantity(item.goodEmergence);
-              return (
-                <li
-                  key={item.id}
-                  className="bg-card @container flex flex-col gap-4 rounded-lg border p-4"
-                >
-                  {/*
+        {/* One wrapping card per species (mirrors the add-shipment form). */}
+        <div>
+          {search.results.length === 0 ? (
+            <p className="text-muted-foreground py-6 text-center text-sm">
+              No species in this shipment.
+            </p>
+          ) : (
+            <ul className="grid gap-4">
+              {search.results.map((item) => {
+                const releasedDraft = editing ? releasedDrafts[item.id] : undefined;
+                const remaining = releasedDraft
+                  ? releasedDraft.remaining
+                  : computeItemRemaining(item);
+                const releasedDisplay = releasedDraft
+                  ? releasedDraft.value === null
+                    ? "Invalid"
+                    : String(releasedDraft.value)
+                  : formatReleasedQuantity(item.goodEmergence);
+                return (
+                  <li
+                    key={item.id}
+                    className="bg-card @container flex flex-col gap-4 rounded-lg border p-4"
+                  >
+                    {/*
                     Header grid driven by the card's own width (container query),
                     not the viewport, since the sidebar changes how much room a
                     card gets. Narrow: image / name / remove on row one, stats on
                     row two. Wide (@lg): everything on a single row.
                   */}
-                  <div className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-3 gap-y-3 @lg:grid-cols-[auto_minmax(0,1fr)_auto_auto]">
-                    <div className="bg-muted relative size-16 shrink-0 overflow-hidden rounded">
-                      {item.images[0] ? (
-                        <Image
-                          src={item.images[0].thumb}
-                          alt=""
-                          width={128}
-                          height={128}
-                          unoptimized
-                          className="size-full object-cover"
-                        />
-                      ) : (
-                        <Bug className="text-muted-foreground absolute inset-0 m-auto size-7" />
-                      )}
-                    </div>
-                    <div className="min-w-0">
-                      <div className="truncate text-base font-medium">{item.commonName}</div>
-                      <div className="text-muted-foreground truncate text-sm italic">
-                        {item.scientificName}
-                      </div>
-                    </div>
-                    <dl className="order-last col-span-3 flex gap-2 @lg:order-none @lg:col-span-1">
-                      <div className="bg-muted min-w-16 rounded-md px-3 py-1.5 text-center">
-                        <dt className="text-muted-foreground text-xs font-medium">Released</dt>
-                        <dd className="text-lg leading-tight font-semibold">{releasedDisplay}</dd>
-                      </div>
-                      <div
-                        className={cn(
-                          "min-w-16 rounded-md px-3 py-1.5 text-center",
-                          remaining === 0
-                            ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300"
-                            : "bg-muted",
-                        )}
-                      >
-                        <dt
-                          className={cn(
-                            "text-xs font-medium",
-                            remaining !== 0 && "text-muted-foreground",
-                          )}
-                        >
-                          Remaining
-                        </dt>
-                        <dd className="text-lg leading-tight font-semibold">
-                          {remaining === null ? (
-                            "—"
-                          ) : remaining === 0 ? (
-                            <span className="inline-flex items-center gap-1">
-                              <CheckCircle2 className="size-4" aria-hidden="true" />
-                              <span>0</span>
-                              <span className="sr-only"> (none remaining)</span>
-                            </span>
-                          ) : (
-                            remaining
-                          )}
-                        </dd>
-                      </div>
-                    </dl>
-                    {editing && (
-                      <Button
-                        type="button"
-                        size="icon"
-                        variant="ghost"
-                        aria-label={
-                          item.inFlightQuantity > 0
-                            ? `Cannot remove ${item.commonName}: already released`
-                            : `Remove ${item.commonName}`
-                        }
-                        disabled={item.inFlightQuantity > 0}
-                        title={
-                          item.inFlightQuantity > 0 ? "Cannot remove: already released" : undefined
-                        }
-                        onClick={() => setPendingDelete(item)}
-                      >
-                        <Trash2 className="size-4" />
-                      </Button>
-                    )}
-                  </div>
-
-                  {editing ? (
-                    <div className="grid grid-cols-[repeat(auto-fill,minmax(8.5rem,1fr))] gap-3">
-                      <div className="space-y-1">
-                        <div className="text-xs font-medium">Released</div>
-                        {item.id > 0 && item.goodEmergence !== null ? (
-                          <ReleasedStepper
-                            value={
-                              releasedDraft?.raw ??
-                              releasedInputs[item.id] ??
-                              String(item.goodEmergence)
-                            }
-                            maximum={
-                              releasedDraft?.maximum ??
-                              Math.max(
-                                0,
-                                item.numberReceived -
-                                  LOSS_FIELDS.reduce((total, field) => total + item[field], 0),
-                              )
-                            }
-                            error={releasedErrors[item.id]}
-                            ariaLabel={`Released for ${item.commonName}`}
-                            onChange={(next) => onReleasedChange?.(item.id, next)}
+                    <div className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-3 gap-y-3 @lg:grid-cols-[auto_minmax(0,1fr)_auto_auto]">
+                      <div className="bg-muted relative size-16 shrink-0 overflow-hidden rounded">
+                        {item.images[0] ? (
+                          <Image
+                            src={item.images[0].thumb}
+                            alt=""
+                            width={128}
+                            height={128}
+                            unoptimized
+                            className="size-full object-cover"
                           />
                         ) : (
-                          <div className="text-muted-foreground h-7 text-sm leading-7">
-                            {formatReleasedQuantity(item.goodEmergence)}
-                          </div>
+                          <Bug className="text-muted-foreground absolute inset-0 m-auto size-7" />
                         )}
                       </div>
-                      {METRIC_COLUMNS.map((col) => (
-                        <div key={col.key} className="space-y-1">
-                          <div className="text-xs font-medium">{col.short}</div>
-                          <MetricStepper
-                            value={item[col.key]}
-                            min={metricMinFor(item, col.key)}
-                            max={metricMaxFor(item, col.key)}
-                            ariaLabel={`${col.label} for ${item.commonName}`}
-                            onChange={(next) => onMetricChange?.(item.id, col.key, next)}
-                          />
+                      <div className="min-w-0">
+                        <div className="truncate text-base font-medium">{item.commonName}</div>
+                        <div className="text-muted-foreground truncate text-sm italic">
+                          {item.scientificName}
                         </div>
-                      ))}
-                    </div>
-                  ) : (
-                    <dl className="grid grid-cols-[repeat(auto-fill,minmax(8.5rem,1fr))] gap-3">
-                      {METRIC_COLUMNS.map((col) => (
-                        <div key={col.key} className="space-y-1">
-                          <dt className="text-xs font-medium">
-                            <span aria-hidden="true">{col.short}</span>
-                            <span className="sr-only">{col.label}</span>
+                      </div>
+                      <dl className="order-last col-span-3 flex gap-2 @lg:order-none @lg:col-span-1">
+                        <div className="bg-muted min-w-16 rounded-md px-3 py-1.5 text-center">
+                          <dt className="text-muted-foreground text-xs font-medium">Released</dt>
+                          <dd className="text-lg leading-tight font-semibold">{releasedDisplay}</dd>
+                        </div>
+                        <div
+                          className={cn(
+                            "min-w-16 rounded-md px-3 py-1.5 text-center",
+                            remaining === 0
+                              ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300"
+                              : "bg-muted",
+                          )}
+                        >
+                          <dt
+                            className={cn(
+                              "text-xs font-medium",
+                              remaining !== 0 && "text-muted-foreground",
+                            )}
+                          >
+                            Remaining
                           </dt>
-                          <dd className="text-sm">{item[col.key]}</dd>
+                          <dd className="text-lg leading-tight font-semibold">
+                            {remaining === null ? (
+                              "—"
+                            ) : remaining === 0 ? (
+                              <span className="inline-flex items-center gap-1">
+                                <CheckCircle2 className="size-4" aria-hidden="true" />
+                                <span>0</span>
+                                <span className="sr-only"> (none remaining)</span>
+                              </span>
+                            ) : (
+                              remaining
+                            )}
+                          </dd>
                         </div>
-                      ))}
-                    </dl>
-                  )}
-                </li>
-              );
-            })}
-          </ul>
-        )}
-      </div>
+                      </dl>
+                      {editing &&
+                        (isShipmentItemRemovalBlocked(item) ? (
+                          // Blocked, but still focusable (aria-disabled, not
+                          // `disabled`): a disabled button gets no hover or
+                          // focus, so its reason could never be shown. The
+                          // reason is always the accessible description, and
+                          // shows as a tooltip on hover, keyboard focus, or tap.
+                          <>
+                            <Tooltip
+                              open={blockedReasonOpenId === item.id}
+                              onOpenChange={(open) => setBlockedReasonOpenId(open ? item.id : null)}
+                            >
+                              <TooltipTrigger asChild>
+                                <Button
+                                  type="button"
+                                  size="icon"
+                                  variant="ghost"
+                                  aria-label={`Remove ${item.commonName}`}
+                                  aria-disabled="true"
+                                  aria-describedby={`${removalReasonIdPrefix}-${item.id}`}
+                                  className="cursor-not-allowed opacity-50 hover:bg-transparent"
+                                  onClick={(event) => {
+                                    // Never opens the remove dialog. preventDefault
+                                    // keeps Radix from closing the tooltip on click,
+                                    // so a tap shows the reason on touch screens.
+                                    event.preventDefault();
+                                    setBlockedReasonOpenId(item.id);
+                                  }}
+                                >
+                                  <Trash2 className="size-4" />
+                                </Button>
+                              </TooltipTrigger>
+                              <TooltipContent>
+                                {SHIPMENT_ITEM_REMOVAL_BLOCKED_REASON}
+                              </TooltipContent>
+                            </Tooltip>
+                            <span id={`${removalReasonIdPrefix}-${item.id}`} className="sr-only">
+                              {SHIPMENT_ITEM_REMOVAL_BLOCKED_REASON}
+                            </span>
+                          </>
+                        ) : (
+                          <Button
+                            type="button"
+                            size="icon"
+                            variant="ghost"
+                            aria-label={`Remove ${item.commonName}`}
+                            onClick={() => setPendingDelete(item)}
+                          >
+                            <Trash2 className="size-4" />
+                          </Button>
+                        ))}
+                    </div>
 
-      <AlertDialog
-        open={pendingDelete !== null}
-        onOpenChange={(open) => {
-          if (!open) setPendingDelete(null);
-        }}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Remove this species from the shipment?</AlertDialogTitle>
-            <AlertDialogDescription>
-              {pendingDelete
-                ? `${pendingDelete.commonName} (${pendingDelete.scientificName}) will be removed when you save changes. Items referenced by a release or release-associated loss cannot be removed.`
-                : null}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction
-              onClick={() => {
-                if (pendingDelete) onRemoveItem?.(pendingDelete.id);
-                setPendingDelete(null);
-              }}
-            >
-              Remove
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
-    </div>
+                    {editing ? (
+                      <div className="grid grid-cols-[repeat(auto-fill,minmax(8.5rem,1fr))] gap-3">
+                        <div className="space-y-1">
+                          <div className="text-xs font-medium">Released</div>
+                          {item.id > 0 && item.goodEmergence !== null ? (
+                            <ReleasedStepper
+                              value={
+                                releasedDraft?.raw ??
+                                releasedInputs[item.id] ??
+                                String(item.goodEmergence)
+                              }
+                              maximum={
+                                releasedDraft?.maximum ??
+                                Math.max(
+                                  0,
+                                  item.numberReceived -
+                                    LOSS_FIELDS.reduce((total, field) => total + item[field], 0),
+                                )
+                              }
+                              error={releasedErrors[item.id]}
+                              ariaLabel={`Released for ${item.commonName}`}
+                              onChange={(next) => onReleasedChange?.(item.id, next)}
+                            />
+                          ) : (
+                            <div className="text-muted-foreground h-7 text-sm leading-7">
+                              {formatReleasedQuantity(item.goodEmergence)}
+                            </div>
+                          )}
+                        </div>
+                        {METRIC_COLUMNS.map((col) => (
+                          <div key={col.key} className="space-y-1">
+                            <div className="text-xs font-medium">{col.short}</div>
+                            <MetricStepper
+                              value={item[col.key]}
+                              min={metricMinFor(item, col.key)}
+                              max={metricMaxFor(item, col.key)}
+                              ariaLabel={`${col.label} for ${item.commonName}`}
+                              onChange={(next) => onMetricChange?.(item.id, col.key, next)}
+                            />
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <dl className="grid grid-cols-[repeat(auto-fill,minmax(8.5rem,1fr))] gap-3">
+                        {METRIC_COLUMNS.map((col) => (
+                          <div key={col.key} className="space-y-1">
+                            <dt className="text-xs font-medium">
+                              <span aria-hidden="true">{col.short}</span>
+                              <span className="sr-only">{col.label}</span>
+                            </dt>
+                            <dd className="text-sm">{item[col.key]}</dd>
+                          </div>
+                        ))}
+                      </dl>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+
+        <AlertDialog
+          open={pendingDelete !== null}
+          onOpenChange={(open) => {
+            if (!open) setPendingDelete(null);
+          }}
+        >
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>Remove this species from the shipment?</AlertDialogTitle>
+              <AlertDialogDescription>
+                {pendingDelete
+                  ? `${pendingDelete.commonName} (${pendingDelete.scientificName}) will be removed when you save changes. Items referenced by a release or release-associated loss cannot be removed.`
+                  : null}
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel>Cancel</AlertDialogCancel>
+              <AlertDialogAction
+                onClick={() => {
+                  if (pendingDelete) onRemoveItem?.(pendingDelete.id);
+                  setPendingDelete(null);
+                }}
+              >
+                Remove
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      </div>
+    </TooltipProvider>
   );
 }
 

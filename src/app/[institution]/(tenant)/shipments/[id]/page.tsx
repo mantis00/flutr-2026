@@ -30,6 +30,11 @@ import {
   buildShipmentItemDeletion,
   deriveManualReleasedDrafts,
 } from "@/components/tenant/shipments/manual-released-draft";
+import {
+  buildConflictRecoveryMessage,
+  buildMissingResourceMessage,
+  type ConflictRecoveryContext,
+} from "@/components/tenant/shipments/conflict-recovery-message";
 import { SpeciesPickerDialog } from "@/components/tenant/shipments/species-picker-dialog";
 import {
   Table,
@@ -87,7 +92,7 @@ export default function ShipmentDetailPage() {
   const [draftItems, setDraftItems] = useState<ShipmentItemRow[]>([]);
   const [releasedInputs, setReleasedInputs] = useState<Record<number, string>>({});
   const [saving, setSaving] = useState(false);
-  const [conflictRecoveryMessage, setConflictRecoveryMessage] = useState<string | null>(null);
+  const [pendingRecovery, setPendingRecovery] = useState<ConflictRecoveryContext | null>(null);
 
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -108,14 +113,27 @@ export default function ShipmentDetailPage() {
   const loadShipment = useCallback(
     async (
       signal?: AbortSignal,
-      options?: { conflictMessage?: string; resetEditingDraft?: boolean },
+      options?: { recovery?: ConflictRecoveryContext; resetEditingDraft?: boolean },
     ) => {
-      const conflictMessage = options?.conflictMessage;
+      const recovery = options?.recovery;
       setStatus("loading");
-      if (!conflictMessage) {
-        setConflictRecoveryMessage(null);
+      if (!recovery) {
+        setPendingRecovery(null);
         setErrorMessage(null);
       }
+      // Reloading after a conflict failed: keep the context so an explicit
+      // retry can finish recovery. Nothing retries the mutation itself.
+      const failRecovery = (context: ConflictRecoveryContext) => {
+        setStatus("error");
+        setPendingRecovery(context);
+        setErrorMessage(
+          buildConflictRecoveryMessage({
+            entity: "shipment",
+            ...context,
+            outcome: "reload-failed",
+          }),
+        );
+      };
       try {
         // Fetch the shipment + its release history in parallel. The release
         // endpoint already returns totalReleased per event so the history table
@@ -131,13 +149,17 @@ export default function ShipmentDetailPage() {
         const detailResult = await detailResponse.json().catch(() => null);
         if (signal?.aborted) return;
         if (!detailResponse.ok) {
-          setStatus("error");
-          if (conflictMessage) {
-            setConflictRecoveryMessage(conflictMessage);
+          if (recovery && detailResponse.status === 404) {
+            // The shipment itself is gone; retrying cannot succeed.
+            setStatus("error");
+            setPendingRecovery(null);
             setErrorMessage(
-              `${conflictMessage} Your changes were not applied, and current values could not be loaded. Retry before editing again.`,
+              buildMissingResourceMessage({ entity: "shipment", action: recovery.action }),
             );
+          } else if (recovery) {
+            failRecovery(recovery);
           } else {
+            setStatus("error");
             setErrorMessage(detailResult?.error?.message ?? "Failed to load shipment.");
           }
           return;
@@ -176,22 +198,19 @@ export default function ShipmentDetailPage() {
         }
 
         setStatus("idle");
-        if (conflictMessage) {
-          setConflictRecoveryMessage(null);
+        if (recovery) {
+          setPendingRecovery(null);
           setErrorMessage(
-            `${conflictMessage} Your changes were not applied. Current values have been loaded; review them and save again if needed.`,
+            buildConflictRecoveryMessage({ entity: "shipment", ...recovery, outcome: "recovered" }),
           );
         }
       } catch (err) {
         if (signal?.aborted) return;
         if (err instanceof DOMException && err.name === "AbortError") return;
-        setStatus("error");
-        if (conflictMessage) {
-          setConflictRecoveryMessage(conflictMessage);
-          setErrorMessage(
-            `${conflictMessage} Your changes were not applied, and current values could not be loaded. Retry before editing again.`,
-          );
+        if (recovery) {
+          failRecovery(recovery);
         } else {
+          setStatus("error");
           setErrorMessage("Failed to load shipment.");
         }
       }
@@ -469,8 +488,15 @@ export default function ShipmentDetailPage() {
         // message, so prefer it when present.
         const detailMessage: string | undefined = result?.error?.details?.[0]?.message;
         const message = detailMessage ?? result?.error?.message ?? "Unable to save changes.";
-        if (response.status === 409) {
-          await loadShipment(undefined, { conflictMessage: message, resetEditingDraft: true });
+        // 409: something loaded here changed (or the request hit a rule that
+        // only current values can explain). 404: the shipment may be gone.
+        // Either way, reload authoritative values; the reload decides whether
+        // the editor recovers or ends in a "no longer exists" state.
+        if (response.status === 409 || response.status === 404) {
+          await loadShipment(undefined, {
+            recovery: { action: "save", serverMessage: message },
+            resetEditingDraft: true,
+          });
         } else {
           setErrorMessage(message);
         }
@@ -528,13 +554,15 @@ export default function ShipmentDetailPage() {
   if (status === "error" || !data) {
     return (
       <div className="flex flex-col gap-4">
-        <p className="text-destructive">{errorMessage ?? "Shipment not available."}</p>
-        {conflictRecoveryMessage && (
+        <p className="text-destructive" role="alert">
+          {errorMessage ?? "Shipment not available."}
+        </p>
+        {pendingRecovery && (
           <Button
             type="button"
             onClick={() =>
               void loadShipment(undefined, {
-                conflictMessage: conflictRecoveryMessage,
+                recovery: pendingRecovery,
                 resetEditingDraft: true,
               })
             }

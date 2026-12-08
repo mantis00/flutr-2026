@@ -308,6 +308,12 @@ per-item Released displays, Remaining/completion, and release capacity.
 quantities. The values may legitimately differ; neither is recomputed from the
 other, and event totals do not impose a second shipment-accounting floor.
 
+Each item also includes `hasReleaseReference` (boolean): `true` when any
+`in_flight` row or any `release_event_losses` row for this institution
+references the item. The shipment editor uses it to block and explain Remove
+before Save (loss-only references included). It is display-only; the PATCH
+deletion precheck and database foreign keys remain authoritative.
+
 Shipment list and detail `remaining`/`isCompleted` are computed from
 `goodEmergence`, not `in_flight`: `remaining = number_received - losses -
 good_emergence`, clamped at 0. A `null` `goodEmergence` means Released is unknown,
@@ -366,8 +372,13 @@ Persisted deletions use the same snapshot contract rather than an ID-only reques
 Legacy ID-only deletions are invalid. Update and deletion IDs must be unique, and
 the same ID cannot appear in both collections. The transaction locks the unique
 update/delete union in ID order and NULL-safely compares all eight expected
-accounting values before any header or item write. Any mismatch returns
-`409 CONFLICT`; the whole transaction writes nothing. Omitting `good_emergence`
+accounting values before any header or item write. Any mismatch — including an
+item that is no longer in this shipment (deleted since load, or an ID from another
+shipment or institution) — returns `409 CONFLICT` with one identical message
+("Shipment items changed or were removed after this shipment was loaded"), so the
+response never reveals where an ID lives; the whole transaction writes nothing. A
+missing or other-tenant **shipment** still returns `404 NOT_FOUND`
+("Shipment not found"). Omitting `good_emergence`
 from an update preserves the locked aggregate after its snapshot matches. A new
 manual Released value must be numeric, and a historical Unknown row cannot
 transition to numeric through this endpoint. Deletion is rejected with an
@@ -375,6 +386,16 @@ actionable `409 CONFLICT` if either `in_flight` or `release_event_losses` refere
 the item; database foreign keys remain the final safeguard. The client handles a
 409 by refetching current values, resetting stale drafts, and requiring a new
 explicit save; it never automatically retries the mutation.
+
+Conflict-recovery copy for the shipment and release editors is built client-side
+by `@/components/tenant/shipments/conflict-recovery-message` from the shared,
+client-safe text in `@/lib/conflict-messages` (which the routes and release
+queries also use). Messages say what changed, which action did not happen (save
+or delete), and that the latest values are shown — never "reload", because the
+editor has already reloaded. If the recovery reload fails, the page keeps the
+context and offers "Retry loading current values"; if it returns `404` (the
+shipment or release no longer exists), the page ends in a "no longer exists"
+state with no retry. A `404` from the mutation itself takes the same reload path.
 
 ### DELETE /api/tenant/shipments/[id]
 

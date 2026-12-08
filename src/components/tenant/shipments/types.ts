@@ -40,8 +40,8 @@ export type ShipmentItemRow = {
   poorEmergence: number;
   /**
    * Event-level actual in-flight total (sum of real `in_flight` rows).
-   * Retained for event history and the referential "cannot remove: already
-   * released" delete guard. It is not an accounting reserve for shipment
+   * Retained for event history (the Remove guard uses `hasReleaseReference`,
+   * which also covers loss-only references). It is not an accounting reserve for shipment
    * editing, Remaining/completion, or release capacity.
    */
   inFlightQuantity: number;
@@ -52,7 +52,31 @@ export type ShipmentItemRow = {
    * unknown (distinct from a tracked `0`).
    */
   goodEmergence: number | null;
+  /**
+   * True when release history references this item — any `in_flight` row or
+   * any release-attributed loss (`release_event_losses`) — so it cannot be
+   * removed. Returned by the shipment detail API; absent on unsaved draft rows.
+   * Display-only: the server's deletion precheck remains authoritative.
+   */
+  hasReleaseReference?: boolean;
 };
+
+/** Visible/announced reason shown on a blocked Remove control. */
+export const SHIPMENT_ITEM_REMOVAL_BLOCKED_REASON =
+  "Can't remove: this species is part of a release's history.";
+
+/**
+ * Whether the shipment editor should block removing this item. Mirrors the
+ * server's deletion reference check (in-flight OR release-attributed loss) so
+ * the user learns before Save. Unsaved draft rows (non-positive ids) are never
+ * blocked. Falls back to `inFlightQuantity` if the flag is absent.
+ */
+export function isShipmentItemRemovalBlocked(
+  item: Pick<ShipmentItemRow, "id" | "inFlightQuantity" | "hasReleaseReference">,
+): boolean {
+  if (item.id <= 0) return false;
+  return item.hasReleaseReference === true || item.inFlightQuantity > 0;
+}
 
 export type ShipmentDetailHeader = {
   id: number;
