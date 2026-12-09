@@ -2,6 +2,7 @@ import {
   commitParsedMetrics,
   deriveMetricDraft,
   deriveMetricDrafts,
+  hasRawQuantityEdits,
   metricDraftKey,
   metricMaximumFor,
   metricMinimumFor,
@@ -179,8 +180,58 @@ describe("commitParsedMetrics", () => {
     expect(commitParsedMetrics(original, { [metricDraftKey(99, "parasite")]: "3" })).toBe(original);
   });
 
+  it("commits an earlier column's waiting entry once a later column frees room", () => {
+    // Damaged caps at 20 - 5 released - 4 poor = 11, so "14" waits for the
+    // Poor entry that follows it in commit order to drop the cap's other term.
+    const start = item({ numberReceived: 20, damagedInTransit: 1, poorEmergence: 4 });
+    const next = commitParsedMetrics(start, {
+      [metricDraftKey(7, "damagedInTransit")]: "14",
+      [metricDraftKey(7, "poorEmergence")]: "1",
+    });
+    expect(next.poorEmergence).toBe(1);
+    expect(next.damagedInTransit).toBe(14);
+  });
+
   it("keeps a committed value that its own raw text still agrees with", () => {
     const next = commitParsedMetrics(item(), { [metricDraftKey(7, "damagedInTransit")]: "1" });
     expect(next.damagedInTransit).toBe(1);
+  });
+});
+
+describe("hasRawQuantityEdits", () => {
+  const loaded = [item({ id: 1 }), item({ id: 2 })];
+
+  it("sees an entry that differs from the loaded value even when it cannot parse", () => {
+    expect(
+      hasRawQuantityEdits(loaded, loaded, { [metricDraftKey(1, "numberReceived")]: "" }, {}),
+    ).toBe(true);
+    expect(hasRawQuantityEdits(loaded, loaded, { [metricDraftKey(1, "parasite")]: "-3" }, {})).toBe(
+      true,
+    );
+    expect(hasRawQuantityEdits(loaded, loaded, {}, { 1: "9999" })).toBe(true);
+  });
+
+  it("ignores an entry that still matches the value its row loaded with", () => {
+    expect(
+      hasRawQuantityEdits(
+        loaded,
+        loaded,
+        { [metricDraftKey(1, "numberReceived")]: "20", [metricDraftKey(2, "parasite")]: "0" },
+        { 1: "5", 2: "5" },
+      ),
+    ).toBe(false);
+  });
+
+  it("ignores entries left behind by a removed row, which the delete diff covers", () => {
+    const remaining = [loaded[0]];
+    expect(
+      hasRawQuantityEdits(loaded, remaining, { [metricDraftKey(2, "parasite")]: "7" }, { 2: "9" }),
+    ).toBe(false);
+  });
+
+  it("ignores entries for rows that were never loaded", () => {
+    expect(
+      hasRawQuantityEdits([], loaded, { [metricDraftKey(1, "parasite")]: "7" }, { 1: "9" }),
+    ).toBe(false);
   });
 });
