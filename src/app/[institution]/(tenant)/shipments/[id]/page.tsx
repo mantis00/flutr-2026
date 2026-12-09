@@ -58,15 +58,12 @@ import {
   confirmDiscardUnsavedChanges,
   useUnsavedChangesWarning,
 } from "@/hooks/use-unsaved-changes-warning";
-
-type MetricKey =
-  | "numberReceived"
-  | "emergedInTransit"
-  | "damagedInTransit"
-  | "diseasedInTransit"
-  | "parasite"
-  | "nonEmergence"
-  | "poorEmergence";
+import {
+  deriveMetricDraft,
+  deriveMetricDrafts,
+  metricDraftKey,
+  type MetricKey,
+} from "@/components/tenant/shipments/metric-draft";
 
 const METRIC_TO_API: Record<MetricKey, string> = {
   numberReceived: "number_received",
@@ -95,6 +92,9 @@ export default function ShipmentDetailPage() {
   const [editing, setEditing] = useState(false);
   const [draftItems, setDraftItems] = useState<ShipmentItemRow[]>([]);
   const [releasedInputs, setReleasedInputs] = useState<Record<number, string>>({});
+  // Raw Received/loss text, keyed by `metricDraftKey`. Present only for boxes
+  // the user has touched; everything else reads its committed number.
+  const [metricInputs, setMetricInputs] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
   const [pendingRecovery, setPendingRecovery] = useState<ConflictRecoveryContext | null>(null);
 
@@ -182,6 +182,7 @@ export default function ShipmentDetailPage() {
                 .map((item) => [item.id, String(item.goodEmergence)]),
             ),
           );
+          setMetricInputs({});
           setEditing(true);
           setForceEditPrompted(false);
           setPickerOpen(false);
@@ -234,6 +235,16 @@ export default function ShipmentDetailPage() {
   const releasedDrafts = useMemo(
     () => deriveManualReleasedDrafts(draftItems, releasedInputs),
     [draftItems, releasedInputs],
+  );
+
+  const metricDrafts = useMemo(
+    () => deriveMetricDrafts(draftItems, metricInputs),
+    [draftItems, metricInputs],
+  );
+
+  const hasInvalidMetricDraft = useMemo(
+    () => Object.values(metricDrafts).some((draft) => draft.value === null),
+    [metricDrafts],
   );
 
   const hasInvalidReleasedDraft = useMemo(
@@ -342,6 +353,7 @@ export default function ShipmentDetailPage() {
           .map((item) => [item.id, String(item.goodEmergence)]),
       ),
     );
+    setMetricInputs({});
     setEditing(true);
   };
 
@@ -351,6 +363,7 @@ export default function ShipmentDetailPage() {
     setEditing(false);
     setDraftItems(data?.items ?? []);
     setReleasedInputs({});
+    setMetricInputs({});
     // Reset the temp id counter so a fresh edit session starts at -1.
     tempIdCounter.current = 0;
   };
@@ -388,9 +401,17 @@ export default function ShipmentDetailPage() {
     });
   }, []);
 
-  const handleMetricChange = useCallback((itemId: number, field: MetricKey, value: number) => {
+  const handleMetricChange = useCallback((itemId: number, field: MetricKey, raw: string) => {
+    setMetricInputs((current) => ({ ...current, [metricDraftKey(itemId, field)]: raw }));
+    // Commit only a usable number. An invalid entry leaves the last valid one
+    // in place, so every bound derived from it stays computable while the raw
+    // text — and its error — stay on screen.
     setDraftItems((current) =>
-      current.map((item) => (item.id === itemId ? { ...item, [field]: value } : item)),
+      current.map((item) => {
+        if (item.id !== itemId) return item;
+        const draft = deriveMetricDraft(item, field, raw);
+        return draft.value === null ? item : { ...item, [field]: draft.value };
+      }),
     );
   }, []);
 
@@ -483,8 +504,8 @@ export default function ShipmentDetailPage() {
   const handleSave = async () => {
     if (!data) return;
 
-    if (Object.values(releasedErrors).some(Boolean)) {
-      setErrorMessage("Correct the invalid Released values before saving.");
+    if (hasInvalidMetricDraft || Object.values(releasedErrors).some(Boolean)) {
+      setErrorMessage("Correct the invalid values before saving.");
       return;
     }
 
@@ -493,6 +514,7 @@ export default function ShipmentDetailPage() {
     if (updateItems.length === 0 && addItems.length === 0 && deleteItems.length === 0) {
       setEditing(false);
       setReleasedInputs({});
+      setMetricInputs({});
       return;
     }
 
@@ -532,6 +554,7 @@ export default function ShipmentDetailPage() {
       }
       setEditing(false);
       setReleasedInputs({});
+      setMetricInputs({});
       tempIdCounter.current = 0;
       await loadShipment();
       // loadShipment without a signal is fine here — the post-save reload
@@ -705,7 +728,10 @@ export default function ShipmentDetailPage() {
               <Button variant="outline" onClick={handleCancelEditing} disabled={saving}>
                 Cancel
               </Button>
-              <Button onClick={handleSave} disabled={saving || hasInvalidReleasedDraft}>
+              <Button
+                onClick={handleSave}
+                disabled={saving || hasInvalidReleasedDraft || hasInvalidMetricDraft}
+              >
                 {saving ? "Saving…" : "Save changes"}
               </Button>
             </div>
@@ -716,6 +742,7 @@ export default function ShipmentDetailPage() {
             items={editing ? draftItems : data.items}
             editing={editing}
             onMetricChange={handleMetricChange}
+            metricDrafts={metricDrafts}
             releasedInputs={releasedInputs}
             releasedErrors={releasedErrors}
             releasedDrafts={releasedDrafts}
