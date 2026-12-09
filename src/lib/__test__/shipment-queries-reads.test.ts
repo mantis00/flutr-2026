@@ -8,6 +8,9 @@ jest.mock("@/lib/db", () => ({
   db: { select: jest.fn(), delete: jest.fn(), transaction: jest.fn() },
 }));
 
+import { and, eq } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
+
 import { createThenableQuery } from "@/__test__/api/_utils/mockDb";
 import { createChainable, createMockTx, type MockTx } from "@/__test__/api/_utils/mockTx";
 import { db } from "@/lib/db";
@@ -28,6 +31,13 @@ import {
 } from "@/lib/schema";
 
 const INSTITUTION_ID = 7;
+
+const dialect = new PgDialect();
+
+/** Renders a Drizzle condition so a test can assert on its SQL text and bound params. */
+function toQuery(condition: unknown) {
+  return dialect.sqlToQuery(condition as Parameters<PgDialect["sqlToQuery"]>[0]);
+}
 
 const mockSelect = db.select as jest.Mock;
 const mockDelete = db.delete as jest.Mock;
@@ -172,15 +182,23 @@ describe("bulkDeleteShipmentsForTenant", () => {
     await bulkDeleteShipmentsForTenant(INSTITUTION_ID);
 
     expect(mockDelete).toHaveBeenCalledWith(shipments);
-    expect(chain.where).toHaveBeenCalled();
+    expect(chain.where).toHaveBeenCalledWith(eq(shipments.institution_id, INSTITUTION_ID));
   });
 });
 
 describe("deleteShipmentsForInstitution", () => {
   /** Stubs the two tx.select calls (target shipments, then target items). */
   function stubTargets(tx: MockTx, shipmentRows: { id: number }[], itemRows: { id: number }[]) {
-    tx.select.mockReturnValueOnce(createChainable(shipmentRows));
-    tx.select.mockReturnValueOnce(createChainable(itemRows));
+    const shipmentQuery = createChainable(shipmentRows);
+    const itemQuery = createChainable(itemRows);
+    tx.select.mockReturnValueOnce(shipmentQuery);
+    tx.select.mockReturnValueOnce(itemQuery);
+    return { shipmentQuery, itemQuery };
+  }
+
+  /** The condition the target-shipment lookup was filtered by. */
+  function targetShipmentCondition(shipmentQuery: ReturnType<typeof createChainable>) {
+    return (shipmentQuery.where.mock.calls as unknown[][])[0][0];
   }
 
   it("reports zero and touches nothing when no shipment matches", async () => {
@@ -197,7 +215,7 @@ describe("deleteShipmentsForInstitution", () => {
 
   it("deletes children before parents, respecting the FK restrictions", async () => {
     const tx = setupTx();
-    stubTargets(tx, [{ id: 1 }, { id: 2 }], [{ id: 101 }]);
+    const { shipmentQuery } = stubTargets(tx, [{ id: 1 }, { id: 2 }], [{ id: 101 }]);
     tx.delete
       .mockReturnValueOnce(createChainable([])) // in_flight
       .mockReturnValueOnce(createChainable([])) // release_event_losses
@@ -216,6 +234,15 @@ describe("deleteShipmentsForInstitution", () => {
       shipment_items,
       shipments,
     ]);
+    expect(targetShipmentCondition(shipmentQuery)).toEqual(
+      and(eq(shipments.institution_id, INSTITUTION_ID)),
+    );
+    // Every destructive statement stays scoped to the tenant.
+    for (const { value } of tx.delete.mock.results) {
+      expect(toQuery((value.where.mock.calls as unknown[][])[0][0]).params).toContain(
+        INSTITUTION_ID,
+      );
+    }
   });
 
   it("skips the item-scoped deletes when the shipments carry no items", async () => {
@@ -234,7 +261,7 @@ describe("deleteShipmentsForInstitution", () => {
 
   it("narrows by year", async () => {
     const tx = setupTx();
-    stubTargets(tx, [{ id: 1 }], []);
+    const { shipmentQuery } = stubTargets(tx, [{ id: 1 }], []);
     tx.delete
       .mockReturnValueOnce(createChainable([]))
       .mockReturnValueOnce(createChainable([{ id: 1 }]));
@@ -242,11 +269,15 @@ describe("deleteShipmentsForInstitution", () => {
     await expect(
       deleteShipmentsForInstitution(INSTITUTION_ID, { mode: "year", year: 2024 }),
     ).resolves.toEqual({ deleted: 1 });
+
+    const query = toQuery(targetShipmentCondition(shipmentQuery));
+    expect(query.sql).toContain("extract(year from");
+    expect(query.params).toEqual([INSTITUTION_ID, 2024]);
   });
 
   it("narrows by an inclusive date range", async () => {
     const tx = setupTx();
-    stubTargets(tx, [{ id: 1 }], []);
+    const { shipmentQuery } = stubTargets(tx, [{ id: 1 }], []);
     tx.delete
       .mockReturnValueOnce(createChainable([]))
       .mockReturnValueOnce(createChainable([{ id: 1 }]));
@@ -258,5 +289,12 @@ describe("deleteShipmentsForInstitution", () => {
         to: "2024-12-31",
       }),
     ).resolves.toEqual({ deleted: 1 });
+
+    // Upper bound is exclusive, so an inclusive 2024-12-31 becomes 2025-01-01.
+    expect(toQuery(targetShipmentCondition(shipmentQuery)).params).toEqual([
+      INSTITUTION_ID,
+      "2024-01-01T00:00:00.000Z",
+      "2025-01-01T00:00:00.000Z",
+    ]);
   });
 });
