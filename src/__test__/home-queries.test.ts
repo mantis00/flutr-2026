@@ -11,7 +11,11 @@ jest.mock("@/lib/queries/inflight", () => ({
 
 import { createThenableQuery } from "@/__test__/api/_utils/mockDb";
 import { db } from "@/lib/db";
-import { getFeaturedSpeciesList, getInstitutionHomeData } from "@/lib/queries/home";
+import {
+  getFeaturedSpeciesList,
+  getInstitutionHomeData,
+  getPublicNewsPreview,
+} from "@/lib/queries/home";
 import {
   currentInFlightBySpeciesSubquery,
   getCurrentInFlightSummary,
@@ -81,5 +85,22 @@ describe("home queries", () => {
       totalButterflies: 0,
       totalSpecies: 0,
     });
+  });
+});
+
+describe("getPublicNewsPreview", () => {
+  it("returns the newest active entry for the institution", async () => {
+    const builder = createThenableQuery([{ id: 3, title: "Spring arrivals" }]);
+    (db.select as jest.Mock).mockReturnValueOnce(builder);
+
+    await expect(getPublicNewsPreview(11)).resolves.toEqual({ id: 3, title: "Spring arrivals" });
+    expect(builder.orderBy).toHaveBeenCalled();
+    expect(builder.limit).toHaveBeenCalledWith(1);
+  });
+
+  it("returns null when the institution has no active news", async () => {
+    (db.select as jest.Mock).mockReturnValueOnce(createThenableQuery([]));
+
+    await expect(getPublicNewsPreview(12)).resolves.toBeNull();
   });
 });

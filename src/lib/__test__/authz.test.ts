@@ -2,9 +2,27 @@ import {
   requireUser,
   normalizeRole,
   AUTH_ERRORS,
+  canAssignRole,
+  canCreateInstitution,
+  canCreateRelease,
+  canCrossTenant,
   canDeleteShipment,
+  canDeleteUser,
+  canEditInventory,
   canEditReleased,
+  canManageGlobalButterflies,
+  canManageInstitutionProfile,
+  canManageSpeciesOverrides,
+  canManageSuppliers,
+  canManageUsers,
+  canModifyUser,
+  canReadShipment,
+  canReadSpecies,
+  canReadSuppliers,
+  canViewDashboard,
+  canViewInventory,
   canWriteShipment,
+  type UserRole,
 } from "@/lib/authz";
 import { hasPermission } from "@/lib/permissions";
 import type { Session } from "next-auth";
@@ -122,5 +140,128 @@ describe("manual Released permission", () => {
 
   it("does not grant EDIT_RELEASED to unknown roles", () => {
     expect(hasPermission("unknown", "EDIT_RELEASED")).toBe(false);
+  });
+});
+
+describe("permission wrappers", () => {
+  const checks = {
+    canViewDashboard,
+    canReadShipment,
+    canWriteShipment,
+    canCreateRelease,
+    canViewInventory,
+    canEditInventory,
+    canReadSuppliers,
+    canManageSuppliers,
+    canReadSpecies,
+    canManageSpeciesOverrides,
+    canManageInstitutionProfile,
+    canCreateInstitution,
+    canManageGlobalButterflies,
+    canCrossTenant,
+    canManageUsers,
+  } as const;
+
+  // Columns: EMPLOYEE, ADMIN, SUPERUSER.
+  const expected: Record<keyof typeof checks, [boolean, boolean, boolean]> = {
+    canViewDashboard: [true, true, true],
+    canReadShipment: [true, true, true],
+    canWriteShipment: [true, true, true],
+    canCreateRelease: [true, true, true],
+    canViewInventory: [false, true, true],
+    canEditInventory: [false, true, true],
+    canReadSuppliers: [true, true, true],
+    canManageSuppliers: [false, true, true],
+    canReadSpecies: [true, true, true],
+    canManageSpeciesOverrides: [true, true, true],
+    canManageInstitutionProfile: [false, true, true],
+    canCreateInstitution: [false, false, true],
+    canManageGlobalButterflies: [false, false, true],
+    canCrossTenant: [false, false, true],
+    canManageUsers: [false, true, true],
+  };
+
+  const roles: UserRole[] = ["EMPLOYEE", "ADMIN", "SUPERUSER"];
+
+  it.each(Object.keys(checks) as (keyof typeof checks)[])("%s matches the policy", (name) => {
+    const results = roles.map((role) => checks[name](requireUser(makeSession({ role }))));
+    expect(results).toEqual(expected[name]);
+  });
+});
+
+describe("user management", () => {
+  const admin = requireUser(makeSession({ id: "1", role: "ADMIN", institutionId: 1 }));
+  const superuser = requireUser(makeSession({ id: "9", role: "SUPERUSER", institutionId: null }));
+  const employee = requireUser(makeSession({ id: "2", role: "EMPLOYEE", institutionId: 1 }));
+
+  const target = (
+    overrides: Partial<{ id: number; role: string; institutionId: number }> = {},
+  ) => ({
+    id: 5,
+    role: "EMPLOYEE",
+    institutionId: 1,
+    ...overrides,
+  });
+
+  describe("canModifyUser", () => {
+    it("refuses a caller without MANAGE_USERS", () => {
+      expect(canModifyUser(employee, target())).toBe(false);
+    });
+
+    it("allows an ADMIN to modify users in their own institution at or below their rank", () => {
+      expect(canModifyUser(admin, target())).toBe(true);
+      expect(canModifyUser(admin, target({ role: "ADMIN" }))).toBe(true);
+      expect(canModifyUser(admin, target({ role: "SUPERUSER" }))).toBe(false);
+    });
+
+    it("blocks an ADMIN from reaching into another institution", () => {
+      expect(canModifyUser(admin, target({ institutionId: 2 }))).toBe(false);
+    });
+
+    it("lets a SUPERUSER modify users in any institution", () => {
+      expect(canModifyUser(superuser, target({ institutionId: 2 }))).toBe(true);
+      expect(canModifyUser(superuser, target({ role: "SUPERUSER", institutionId: 2 }))).toBe(true);
+    });
+  });
+
+  describe("canAssignRole", () => {
+    it("refuses a caller without MANAGE_USERS", () => {
+      expect(canAssignRole(employee, "EMPLOYEE")).toBe(false);
+    });
+
+    it("refuses a role above the caller's own", () => {
+      expect(canAssignRole(admin, "SUPERUSER")).toBe(false);
+      expect(canAssignRole(admin, "ADMIN")).toBe(true);
+      expect(canAssignRole(superuser, "SUPERUSER")).toBe(true);
+    });
+
+    it("applies cross-tenant and rank checks to the target when one is given", () => {
+      expect(canAssignRole(admin, "ADMIN", target())).toBe(true);
+      expect(canAssignRole(admin, "ADMIN", target({ institutionId: 2 }))).toBe(false);
+      expect(canAssignRole(admin, "ADMIN", target({ role: "SUPERUSER" }))).toBe(false);
+      expect(canAssignRole(superuser, "ADMIN", target({ institutionId: 2 }))).toBe(true);
+    });
+  });
+
+  describe("canDeleteUser", () => {
+    it("refuses a caller without MANAGE_USERS", () => {
+      expect(canDeleteUser(employee, target())).toBe(false);
+    });
+
+    it("refuses self-deletion even for a SUPERUSER", () => {
+      expect(canDeleteUser(admin, target({ id: 1 }))).toBe(false);
+      expect(canDeleteUser(superuser, target({ id: 9, institutionId: 2 }))).toBe(false);
+    });
+
+    it("requires strictly higher rank, unlike canModifyUser", () => {
+      expect(canDeleteUser(admin, target())).toBe(true);
+      expect(canDeleteUser(admin, target({ role: "ADMIN" }))).toBe(false);
+      expect(canDeleteUser(superuser, target({ role: "ADMIN" }))).toBe(true);
+      expect(canDeleteUser(superuser, target({ role: "SUPERUSER" }))).toBe(false);
+    });
+
+    it("blocks an ADMIN from deleting outside their institution", () => {
+      expect(canDeleteUser(admin, target({ institutionId: 2 }))).toBe(false);
+    });
   });
 });

@@ -2,7 +2,7 @@ const mockInsert = jest.fn();
 const mockOnConflictDoNothing = jest.fn();
 const mockOnConflictDoUpdate = jest.fn();
 const mockReturning = jest.fn();
-const mockValues = jest.fn((rows: unknown) => ({
+const mockValues = jest.fn((_rows: unknown) => ({
   onConflictDoNothing: mockOnConflictDoNothing,
   onConflictDoUpdate: mockOnConflictDoUpdate,
 }));

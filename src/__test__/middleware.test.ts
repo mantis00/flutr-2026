@@ -138,6 +138,26 @@ describe("middleware", () => {
     expect(response.headers.get("location")).toBeNull();
   });
 
+  it("redirects to /unauthorized for a role outside the supported set", () => {
+    const req = makeRequest("/monarch-house/dashboard", {
+      id: "1",
+      role: "VIEWER" as unknown as SessionUser["role"],
+      institutionSlug: "monarch-house",
+    });
+
+    expect(handleAuthorizedRequest(req).headers.get("location")).toContain("/unauthorized");
+  });
+
+  it("accepts a lower-case stored role, which is upper-cased before the check", () => {
+    const req = makeRequest("/monarch-house/dashboard", {
+      id: "1",
+      role: "admin" as unknown as SessionUser["role"],
+      institutionSlug: "monarch-house",
+    });
+
+    expect(handleAuthorizedRequest(req).headers.get("location")).toBeNull();
+  });
+
   it("redirects to /unauthorized when non-superuser has no institution slug", () => {
     const response = handleAuthorizedRequest(
       makeRequest("/monarch-house/dashboard", makeUser("EMPLOYEE")),
