@@ -2,7 +2,7 @@ import bcrypt from "bcrypt";
 import { and, asc, count, eq, ne } from "drizzle-orm";
 
 import { db } from "@/lib/db";
-import { users } from "@/lib/schema";
+import { institutions, users } from "@/lib/schema";
 import { tenantCondition } from "@/lib/tenant";
 
 import type { AuthenticatedUser } from "@/lib/authz";
@@ -62,6 +62,7 @@ export async function getUserById(userId: number) {
     .select({
       id: users.id,
       institutionId: users.institution_id,
+      institutionSlug: institutions.slug,
       name: users.name,
       email: users.email,
       role: users.role,
@@ -69,6 +70,7 @@ export async function getUserById(userId: number) {
       updatedAt: users.updated_at,
     })
     .from(users)
+    .leftJoin(institutions, eq(users.institution_id, institutions.id))
     .where(eq(users.id, userId))
     .limit(1);
 

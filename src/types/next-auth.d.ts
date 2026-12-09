@@ -23,5 +23,10 @@ declare module "next-auth/jwt" {
     role: string;
     institutionId: number;
     institutionSlug?: string;
+    /**
+     * Epoch seconds of the last database re-read of the claims above.
+     * Written only by the Node `jwt` callback in `src/auth.ts`; never surfaced on the session.
+     */
+    freshAt?: number;
   }
 }
