@@ -59,7 +59,7 @@ import {
   useUnsavedChangesWarning,
 } from "@/hooks/use-unsaved-changes-warning";
 import {
-  deriveMetricDraft,
+  commitParsedMetrics,
   deriveMetricDrafts,
   metricDraftKey,
   type MetricKey,
@@ -401,19 +401,21 @@ export default function ShipmentDetailPage() {
     });
   }, []);
 
-  const handleMetricChange = useCallback((itemId: number, field: MetricKey, raw: string) => {
-    setMetricInputs((current) => ({ ...current, [metricDraftKey(itemId, field)]: raw }));
-    // Commit only a usable number. An invalid entry leaves the last valid one
-    // in place, so every bound derived from it stays computable while the raw
-    // text — and its error — stay on screen.
-    setDraftItems((current) =>
-      current.map((item) => {
-        if (item.id !== itemId) return item;
-        const draft = deriveMetricDraft(item, field, raw);
-        return draft.value === null ? item : { ...item, [field]: draft.value };
-      }),
-    );
-  }, []);
+  const handleMetricChange = useCallback(
+    (itemId: number, field: MetricKey, raw: string) => {
+      const nextInputs = { ...metricInputs, [metricDraftKey(itemId, field)]: raw };
+      setMetricInputs(nextInputs);
+      // Commit only usable numbers, and re-resolve the whole item: this edit
+      // can widen another column's bound, and a committed number that lagged
+      // behind its box would be the one that got saved. An entry that still
+      // doesn't parse keeps its last valid number, so the bounds derived from
+      // it stay computable while the raw text — and its error — stay on screen.
+      setDraftItems((current) =>
+        current.map((item) => (item.id === itemId ? commitParsedMetrics(item, nextInputs) : item)),
+      );
+    },
+    [metricInputs],
+  );
 
   const handleReleasedChange = useCallback((itemId: number, raw: string) => {
     setReleasedInputs((current) => ({ ...current, [itemId]: raw }));

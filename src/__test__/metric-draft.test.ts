@@ -1,4 +1,5 @@
 import {
+  commitParsedMetrics,
   deriveMetricDraft,
   deriveMetricDrafts,
   metricDraftKey,
@@ -126,5 +127,60 @@ describe("deriveMetricDrafts", () => {
     const drafts = deriveMetricDrafts([item({ id: -1 }), item({ id: -2 })], {});
     expect(drafts[metricDraftKey(-1, "numberReceived")]).toBeDefined();
     expect(drafts[metricDraftKey(-2, "numberReceived")]).toBeDefined();
+  });
+});
+
+describe("commitParsedMetrics", () => {
+  it("commits an entry that a sibling's edit has just made valid", () => {
+    // Received 20, Damaged 1, Poor 1, Released 5 => Damaged caps at 14.
+    const typedTwelve = commitParsedMetrics(item(), {
+      [metricDraftKey(7, "damagedInTransit")]: "12",
+    });
+    expect(typedTwelve.damagedInTransit).toBe(12);
+
+    // 130 is refused at that cap, so the committed number stays 12 ...
+    const refused = commitParsedMetrics(typedTwelve, {
+      [metricDraftKey(7, "damagedInTransit")]: "130",
+    });
+    expect(refused.damagedInTransit).toBe(12);
+
+    // ... and raising Received widens the cap, so it must commit now rather
+    // than leave 12 behind for the save payload while the box reads 130.
+    const roomier = commitParsedMetrics(refused, {
+      [metricDraftKey(7, "numberReceived")]: "600",
+      [metricDraftKey(7, "damagedInTransit")]: "130",
+    });
+    expect(roomier.numberReceived).toBe(600);
+    expect(roomier.damagedInTransit).toBe(130);
+  });
+
+  it("commits in either direction, so a lowered loss frees room for another", () => {
+    const start = item({ numberReceived: 20, damagedInTransit: 10, poorEmergence: 0 });
+    const next = commitParsedMetrics(start, {
+      [metricDraftKey(7, "poorEmergence")]: "5",
+      [metricDraftKey(7, "damagedInTransit")]: "2",
+    });
+    expect(next.damagedInTransit).toBe(2);
+    expect(next.poorEmergence).toBe(5);
+  });
+
+  it("leaves a still-invalid entry uncommitted", () => {
+    const next = commitParsedMetrics(item(), {
+      [metricDraftKey(7, "damagedInTransit")]: "9999",
+      [metricDraftKey(7, "parasite")]: "",
+    });
+    expect(next.damagedInTransit).toBe(1);
+    expect(next.parasite).toBe(0);
+  });
+
+  it("ignores raw text belonging to other items and returns the item unchanged", () => {
+    const original = item();
+    expect(commitParsedMetrics(original, {})).toBe(original);
+    expect(commitParsedMetrics(original, { [metricDraftKey(99, "parasite")]: "3" })).toBe(original);
+  });
+
+  it("keeps a committed value that its own raw text still agrees with", () => {
+    const next = commitParsedMetrics(item(), { [metricDraftKey(7, "damagedInTransit")]: "1" });
+    expect(next.damagedInTransit).toBe(1);
   });
 });

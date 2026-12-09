@@ -85,6 +85,41 @@ export function deriveMetricDraft(
   return { raw, minimum, maximum, value: parsed.value };
 }
 
+/**
+ * Commit every raw entry for this item that currently parses.
+ *
+ * A column's bound is derived from its siblings, so editing one field can make
+ * a previously refused entry on another field valid with no change event of
+ * its own. The committed numbers are what the save payload, the totals and
+ * every bound read, so they must not lag behind what the boxes show.
+ *
+ * Passes repeat until nothing else parses: each column can only ever settle on
+ * its own raw value, so this commits at most once per column and terminates.
+ * Returns the same object when nothing changed, so callers can skip a render.
+ */
+export function commitParsedMetrics(
+  item: ShipmentItemRow,
+  metricInputs: Readonly<Record<string, string>>,
+): ShipmentItemRow {
+  let committed = item;
+
+  for (let progressed = true; progressed; ) {
+    progressed = false;
+    for (const field of METRIC_KEYS) {
+      const raw = metricInputs[metricDraftKey(committed.id, field)];
+      if (raw === undefined) continue;
+
+      const draft = deriveMetricDraft(committed, field, raw);
+      if (draft.value === null || draft.value === committed[field]) continue;
+
+      committed = { ...committed, [field]: draft.value };
+      progressed = true;
+    }
+  }
+
+  return committed;
+}
+
 export function deriveMetricDrafts(
   items: readonly ShipmentItemRow[],
   metricInputs: Readonly<Record<string, string>>,
