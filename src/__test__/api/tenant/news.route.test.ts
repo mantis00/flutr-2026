@@ -314,6 +314,29 @@ describe("News API", () => {
         expect.objectContaining({ id: 1, slug: SLUG, is_active: false }),
       );
     });
+
+    it("accepts image_url: null so a blank image field clears the stored image", async () => {
+      mockUpdateTenantNewsEntry.mockResolvedValueOnce({ ...sampleNews, image_url: null });
+
+      const response = (await patchNews(
+        makePatchRequest("1", { title: "Still Here", image_url: null }, SLUG),
+        routeContext("1"),
+      ))!;
+      expect(response.status).toBe(200);
+      expect(mockUpdateTenantNewsEntry).toHaveBeenCalledWith(
+        expect.objectContaining({ id: 1, slug: SLUG, image_url: null }),
+      );
+    });
+
+    it("still rejects an image_url that is not a URL", async () => {
+      const response = (await patchNews(
+        makePatchRequest("1", { image_url: "not-a-url" }, SLUG),
+        routeContext("1"),
+      ))!;
+      expect(response.status).toBe(400);
+      expect((await response.json()).error.code).toBe("INVALID_REQUEST");
+      expect(mockUpdateTenantNewsEntry).not.toHaveBeenCalled();
+    });
   });
 
   // -----------------------------------------------------------------------
