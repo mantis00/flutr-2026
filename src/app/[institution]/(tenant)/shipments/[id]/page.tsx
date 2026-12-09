@@ -61,6 +61,7 @@ import {
 import {
   commitParsedMetrics,
   deriveMetricDrafts,
+  hasRawQuantityEdits,
   metricDraftKey,
   type MetricKey,
 } from "@/components/tenant/shipments/metric-draft";
@@ -242,15 +243,19 @@ export default function ShipmentDetailPage() {
     [draftItems, metricInputs],
   );
 
+  // Gated on `editing`: outside edit mode the drafts mirror the server's rows,
+  // and a legacy out-of-range row is not a draft the user can correct.
   const hasInvalidMetricDraft = useMemo(
-    () => Object.values(metricDrafts).some((draft) => draft.value === null),
-    [metricDrafts],
+    () => editing && Object.values(metricDrafts).some((draft) => draft.value === null),
+    [editing, metricDrafts],
   );
 
   const hasInvalidReleasedDraft = useMemo(
-    () => Object.values(releasedDrafts).some((draft) => draft.value === null),
-    [releasedDrafts],
+    () => editing && Object.values(releasedDrafts).some((draft) => draft.value === null),
+    [editing, releasedDrafts],
   );
+
+  const hasInvalidDraft = hasInvalidMetricDraft || hasInvalidReleasedDraft;
 
   const accountingItems = useMemo(() => {
     if (!editing) return data?.items ?? [];
@@ -262,22 +267,29 @@ export default function ShipmentDetailPage() {
     });
   }, [data, draftItems, editing, releasedDrafts]);
 
+  // A refused entry leaves its column's last committed number in place, so
+  // every total that number feeds is reported unavailable rather than shown as
+  // an accounting figure the boxes contradict.
   const totals = useMemo(() => {
     const items = accountingItems;
-    const totalReceived = items.reduce((acc, item) => acc + item.numberReceived, 0);
-    const totalLosses = items.reduce(
-      (acc, item) =>
-        acc +
-        item.emergedInTransit +
-        item.damagedInTransit +
-        item.diseasedInTransit +
-        item.parasite +
-        item.nonEmergence +
-        item.poorEmergence,
-      0,
-    );
-    const totalReleased = hasInvalidReleasedDraft ? null : computeShipmentReleasedTotal(items);
-    const remaining = hasInvalidReleasedDraft
+    const totalReceived = hasInvalidMetricDraft
+      ? null
+      : items.reduce((acc, item) => acc + item.numberReceived, 0);
+    const totalLosses = hasInvalidMetricDraft
+      ? null
+      : items.reduce(
+          (acc, item) =>
+            acc +
+            item.emergedInTransit +
+            item.damagedInTransit +
+            item.diseasedInTransit +
+            item.parasite +
+            item.nonEmergence +
+            item.poorEmergence,
+          0,
+        );
+    const totalReleased = hasInvalidDraft ? null : computeShipmentReleasedTotal(items);
+    const remaining = hasInvalidDraft
       ? null
       : items.reduce((acc, item) => acc + computeItemRemaining(item), 0);
     return {
@@ -287,7 +299,7 @@ export default function ShipmentDetailPage() {
       remaining,
       isCompleted: items.length > 0 && remaining === 0,
     };
-  }, [accountingItems, hasInvalidReleasedDraft]);
+  }, [accountingItems, hasInvalidDraft, hasInvalidMetricDraft]);
 
   const speciesAbortRef = useRef<AbortController | null>(null);
 
@@ -495,7 +507,8 @@ export default function ShipmentDetailPage() {
     editing &&
     (pendingChanges.updateItems.length > 0 ||
       pendingChanges.addItems.length > 0 ||
-      pendingChanges.deleteItems.length > 0);
+      pendingChanges.deleteItems.length > 0 ||
+      hasRawQuantityEdits(data?.items ?? [], draftItems, metricInputs, releasedInputs));
 
   useUnsavedChangesWarning(isDirty && !saving);
 
@@ -506,7 +519,7 @@ export default function ShipmentDetailPage() {
   const handleSave = async () => {
     if (!data) return;
 
-    if (hasInvalidMetricDraft || Object.values(releasedErrors).some(Boolean)) {
+    if (hasInvalidDraft) {
       setErrorMessage("Correct the invalid values before saving.");
       return;
     }
@@ -678,7 +691,7 @@ export default function ShipmentDetailPage() {
           </CardHeader>
           <CardContent className="px-3">
             <div className="text-base font-semibold">
-              {hasInvalidReleasedDraft
+              {hasInvalidDraft
                 ? "Invalid draft"
                 : totals.isCompleted
                   ? "Completed"
@@ -686,11 +699,11 @@ export default function ShipmentDetailPage() {
             </div>
           </CardContent>
         </Card>
-        <SummaryCard label="Received" value={totals.totalReceived} />
-        <SummaryCard label="Losses" value={totals.totalLosses} />
+        <SummaryCard label="Received" value={totals.totalReceived ?? "—"} />
+        <SummaryCard label="Losses" value={totals.totalLosses ?? "—"} />
         <SummaryCard
           label="Released"
-          value={hasInvalidReleasedDraft ? "—" : formatReleasedQuantity(totals.totalReleased)}
+          value={hasInvalidDraft ? "—" : formatReleasedQuantity(totals.totalReleased)}
         />
       </div>
 
@@ -730,10 +743,7 @@ export default function ShipmentDetailPage() {
               <Button variant="outline" onClick={handleCancelEditing} disabled={saving}>
                 Cancel
               </Button>
-              <Button
-                onClick={handleSave}
-                disabled={saving || hasInvalidReleasedDraft || hasInvalidMetricDraft}
-              >
+              <Button onClick={handleSave} disabled={saving || hasInvalidDraft}>
                 {saving ? "Saving…" : "Save changes"}
               </Button>
             </div>

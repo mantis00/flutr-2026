@@ -24,6 +24,7 @@ import {
 import { useSpeciesSearch, type SpeciesItem } from "@/hooks/use-species-search";
 import { cn } from "@/lib/utils";
 
+import { POSTGRES_INTEGER_MAX } from "@/lib/quantity";
 import {
   computeItemMaximumReleased,
   computeItemRemaining,
@@ -411,7 +412,7 @@ function QuantityStepper({
           variant="outline"
           className="size-7"
           aria-label={`Increase ${ariaLabel}`}
-          disabled={parsed === null || (typeof max === "number" && parsed >= max)}
+          disabled={parsed === null || parsed >= (max ?? POSTGRES_INTEGER_MAX)}
           onClick={() => onChange(String((parsed ?? 0) + 1))}
         >
           <Plus className="size-3" />

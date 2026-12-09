@@ -135,3 +135,37 @@ export function deriveMetricDrafts(
 
   return drafts;
 }
+
+/**
+ * True when a quantity box's raw text differs from the number its row loaded
+ * with, whether or not that text parses.
+ *
+ * The save diff only sees committed numbers, so an entry that never parses is
+ * invisible to it and would otherwise be discarded without a prompt. Only rows
+ * that were loaded and are still in the draft count: removals and additions are
+ * already part of the diff, and a stale entry for a removed row is not an edit.
+ */
+export function hasRawQuantityEdits(
+  loadedItems: readonly ShipmentItemRow[],
+  draftItems: readonly ShipmentItemRow[],
+  metricInputs: Readonly<Record<string, string>>,
+  releasedInputs: Readonly<Record<number, string>>,
+): boolean {
+  const draftIds = new Set(draftItems.map((item) => item.id));
+  const loaded = new Map(
+    loadedItems.filter((item) => draftIds.has(item.id)).map((item) => [item.id, item]),
+  );
+
+  for (const [key, raw] of Object.entries(metricInputs)) {
+    const separator = key.lastIndexOf(":");
+    const item = loaded.get(Number(key.slice(0, separator)));
+    if (item && raw !== String(item[key.slice(separator + 1) as MetricKey])) return true;
+  }
+
+  for (const [itemId, raw] of Object.entries(releasedInputs)) {
+    const item = loaded.get(Number(itemId));
+    if (item && raw !== String(item.goodEmergence)) return true;
+  }
+
+  return false;
+}
