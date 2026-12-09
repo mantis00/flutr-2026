@@ -54,6 +54,10 @@ import {
   type SpeciesPickerOption,
 } from "@/components/tenant/shipments/types";
 import type { SpeciesImage } from "@/lib/wingspan/images";
+import {
+  confirmDiscardUnsavedChanges,
+  useUnsavedChangesWarning,
+} from "@/hooks/use-unsaved-changes-warning";
 
 type MetricKey =
   | "numberReceived"
@@ -342,6 +346,8 @@ export default function ShipmentDetailPage() {
   };
 
   const handleCancelEditing = () => {
+    // Cancel doesn't navigate, so the hook can't see it — confirm here.
+    if (isDirty && !confirmDiscardUnsavedChanges()) return;
     setEditing(false);
     setDraftItems(data?.items ?? []);
     setReleasedInputs({});
@@ -400,19 +406,13 @@ export default function ShipmentDetailPage() {
     return errors;
   }, [releasedDrafts]);
 
-  const handleRemoveDraftItem = useCallback((itemId: number) => {
-    setDraftItems((current) => current.filter((item) => item.id !== itemId));
-  }, []);
-
-  const handleSave = async () => {
-    if (!data) return;
-
-    if (Object.values(releasedErrors).some(Boolean)) {
-      setErrorMessage("Correct the invalid Released values before saving.");
-      return;
-    }
-
-    const original = new Map(data.items.map((item) => [item.id, item]));
+  /**
+   * The edit session's diff against the server's values. Shared by Save and
+   * the unsaved-changes guard so there is one definition of "changed".
+   */
+  const pendingChanges = useMemo(() => {
+    const originalItems = data?.items ?? [];
+    const original = new Map(originalItems.map((item) => [item.id, item]));
     // Only consider real (positive id) draft rows when computing deletions —
     // negative ids are session-local additions, not existing rows.
     const existingDraftIds = new Set(
@@ -461,9 +461,34 @@ export default function ShipmentDetailPage() {
         poor_emergence: draft.poorEmergence,
       }));
 
-    const deleteItems = data.items
+    const deleteItems = originalItems
       .filter((item) => !existingDraftIds.has(item.id))
       .map(buildShipmentItemDeletion);
+
+    return { updateItems, addItems, deleteItems };
+  }, [data, draftItems, releasedDrafts]);
+
+  const isDirty =
+    editing &&
+    (pendingChanges.updateItems.length > 0 ||
+      pendingChanges.addItems.length > 0 ||
+      pendingChanges.deleteItems.length > 0);
+
+  useUnsavedChangesWarning(isDirty && !saving);
+
+  const handleRemoveDraftItem = useCallback((itemId: number) => {
+    setDraftItems((current) => current.filter((item) => item.id !== itemId));
+  }, []);
+
+  const handleSave = async () => {
+    if (!data) return;
+
+    if (Object.values(releasedErrors).some(Boolean)) {
+      setErrorMessage("Correct the invalid Released values before saving.");
+      return;
+    }
+
+    const { updateItems, addItems, deleteItems } = pendingChanges;
 
     if (updateItems.length === 0 && addItems.length === 0 && deleteItems.length === 0) {
       setEditing(false);
@@ -506,6 +531,7 @@ export default function ShipmentDetailPage() {
         return;
       }
       setEditing(false);
+      setReleasedInputs({});
       tempIdCounter.current = 0;
       await loadShipment();
       // loadShipment without a signal is fine here — the post-save reload
