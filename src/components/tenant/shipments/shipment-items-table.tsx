@@ -24,8 +24,9 @@ import {
 import { useSpeciesSearch, type SpeciesItem } from "@/hooks/use-species-search";
 import { cn } from "@/lib/utils";
 
+import { POSTGRES_INTEGER_MAX } from "@/lib/quantity";
 import {
-  computeItemEditReserve,
+  computeItemMaximumReleased,
   computeItemRemaining,
   formatReleasedQuantity,
   isShipmentItemRemovalBlocked,
@@ -33,16 +34,12 @@ import {
   type ShipmentItemRow,
 } from "./types";
 import type { ManualReleasedDraft } from "./manual-released-draft";
-
-type LossField =
-  | "emergedInTransit"
-  | "damagedInTransit"
-  | "diseasedInTransit"
-  | "parasite"
-  | "nonEmergence"
-  | "poorEmergence";
-
-type MetricKey = "numberReceived" | LossField;
+import {
+  deriveMetricDraft,
+  metricDraftKey,
+  type MetricDraft,
+  type MetricKey,
+} from "./metric-draft";
 
 interface MetricColumn {
   key: MetricKey;
@@ -60,54 +57,23 @@ const METRIC_COLUMNS: MetricColumn[] = [
   { key: "poorEmergence", label: "Poor emergence", short: "Poor-emerg" },
 ];
 
-/**
- * Loss columns that must satisfy
- * `sum(losses) + (goodEmergence ?? 0) ≤ numberReceived` server-side.
- * Good Emergence is the authoritative shipment-accounting reserve; event
- * history may intentionally differ and is not a second metric-edit floor.
- */
-const LOSS_FIELDS: LossField[] = [
-  "emergedInTransit",
-  "damagedInTransit",
-  "diseasedInTransit",
-  "parasite",
-  "nonEmergence",
-  "poorEmergence",
-];
-
 interface ShipmentItemsTableProps {
   items: ShipmentItemRow[];
   /** When true, every metric is editable inline with steppers + a numeric input. */
   editing: boolean;
-  /** Called when editing mode is on and the user changes a metric. */
-  onMetricChange?: (itemId: number, field: MetricKey, value: number) => void;
+  /**
+   * Called when editing mode is on and the user changes a metric. Receives the
+   * raw text, which the parent parses — this table never rewrites it.
+   */
+  onMetricChange?: (itemId: number, field: MetricKey, raw: string) => void;
+  /** Keyed by `metricDraftKey(itemId, field)`. */
+  metricDrafts?: Record<string, MetricDraft>;
   releasedInputs?: Record<number, string>;
   releasedErrors?: Record<number, string | undefined>;
   releasedDrafts?: Record<number, ManualReleasedDraft>;
   onReleasedChange?: (itemId: number, value: string) => void;
   /** Called when editing mode is on and the user wants to remove an item. */
   onRemoveItem?: (itemId: number) => void;
-}
-
-/**
- * Per-column maximum in edit mode.
- *
- * - `numberReceived` cannot drop below aggregate Released plus `sum(losses)`.
- * - Individual loss columns cannot push the total losses past
- *   `numberReceived - reserved`. Clamping at this cap gives the user immediate
- *   feedback instead of a server error after Save.
- */
-function metricMaxFor(item: ShipmentItemRow, field: MetricKey): number | undefined {
-  if (field === "numberReceived") return undefined;
-
-  const otherLosses = LOSS_FIELDS.filter((k) => k !== field).reduce((acc, k) => acc + item[k], 0);
-  return Math.max(0, item.numberReceived - computeItemEditReserve(item) - otherLosses);
-}
-
-function metricMinFor(item: ShipmentItemRow, field: MetricKey): number {
-  if (field !== "numberReceived") return 0;
-  const totalLosses = LOSS_FIELDS.reduce((acc, k) => acc + item[k], 0);
-  return computeItemEditReserve(item) + totalLosses;
 }
 
 type ItemSpeciesItem = SpeciesItem & ShipmentItemRow;
@@ -122,6 +88,7 @@ export function ShipmentItemsTable({
   items,
   editing,
   onMetricChange,
+  metricDrafts = {},
   releasedInputs = {},
   releasedErrors = {},
   releasedDrafts = {},
@@ -307,19 +274,15 @@ export function ShipmentItemsTable({
                         <div className="space-y-1">
                           <div className="text-xs font-medium">Released</div>
                           {item.id > 0 && item.goodEmergence !== null ? (
-                            <ReleasedStepper
+                            <QuantityStepper
                               value={
                                 releasedDraft?.raw ??
                                 releasedInputs[item.id] ??
                                 String(item.goodEmergence)
                               }
-                              maximum={
+                              max={
                                 releasedDraft?.maximum ??
-                                Math.max(
-                                  0,
-                                  item.numberReceived -
-                                    LOSS_FIELDS.reduce((total, field) => total + item[field], 0),
-                                )
+                                Math.max(0, computeItemMaximumReleased(item))
                               }
                               error={releasedErrors[item.id]}
                               ariaLabel={`Released for ${item.commonName}`}
@@ -331,18 +294,24 @@ export function ShipmentItemsTable({
                             </div>
                           )}
                         </div>
-                        {METRIC_COLUMNS.map((col) => (
-                          <div key={col.key} className="space-y-1">
-                            <div className="text-xs font-medium">{col.short}</div>
-                            <MetricStepper
-                              value={item[col.key]}
-                              min={metricMinFor(item, col.key)}
-                              max={metricMaxFor(item, col.key)}
-                              ariaLabel={`${col.label} for ${item.commonName}`}
-                              onChange={(next) => onMetricChange?.(item.id, col.key, next)}
-                            />
-                          </div>
-                        ))}
+                        {METRIC_COLUMNS.map((col) => {
+                          const draft =
+                            metricDrafts[metricDraftKey(item.id, col.key)] ??
+                            deriveMetricDraft(item, col.key);
+                          return (
+                            <div key={col.key} className="space-y-1">
+                              <div className="text-xs font-medium">{col.short}</div>
+                              <QuantityStepper
+                                value={draft.raw}
+                                min={draft.minimum}
+                                max={draft.maximum}
+                                error={draft.error}
+                                ariaLabel={`${col.label} for ${item.commonName}`}
+                                onChange={(next) => onMetricChange?.(item.id, col.key, next)}
+                              />
+                            </div>
+                          );
+                        })}
                       </div>
                     ) : (
                       <dl className="grid grid-cols-[repeat(auto-fill,minmax(8.5rem,1fr))] gap-3">
@@ -397,18 +366,42 @@ export function ShipmentItemsTable({
   );
 }
 
-interface ReleasedStepperProps {
+interface QuantityStepperProps {
+  /** The raw text the user typed; never rewritten by this component. */
   value: string;
-  maximum: number;
-  error?: string;
   ariaLabel: string;
   onChange: (value: string) => void;
+  min?: number;
+  /** Omit for a field with no ceiling beyond the column's own `int4` bound. */
+  max?: number;
+  error?: string;
 }
 
-function ReleasedStepper({ value, maximum, error, ariaLabel, onChange }: ReleasedStepperProps) {
+/**
+ * One quantity box with +/− steppers, shared by Released and every
+ * Received/loss metric.
+ *
+ * It deliberately does not clamp: an out-of-range or unparseable entry stays
+ * on screen and is reported through `error`, so the user sees what they typed
+ * and why it was refused instead of having it silently replaced. The steppers
+ * stop at the bounds, and are unavailable while the text is unusable, since
+ * there is no number to step from.
+ */
+function QuantityStepper({
+  value,
+  ariaLabel,
+  onChange,
+  min = 0,
+  max,
+  error,
+}: QuantityStepperProps) {
+  // Stable ids for the visually-hidden constraint hint and the error text so
+  // screen readers get both via aria-describedby. useId() is hydration-safe.
   const hintId = useId();
   const errorId = useId();
+
   const parsed = /^\d+$/.test(value) ? Number(value) : null;
+  const hint = typeof max === "number" ? `Allowed range ${min} to ${max}.` : `Minimum ${min}.`;
 
   return (
     <div>
@@ -419,16 +412,16 @@ function ReleasedStepper({ value, maximum, error, ariaLabel, onChange }: Release
           variant="outline"
           className="size-7"
           aria-label={`Increase ${ariaLabel}`}
-          disabled={parsed !== null && parsed >= maximum}
-          onClick={() => onChange(String(Math.min(maximum, (parsed ?? 0) + 1)))}
+          disabled={parsed === null || parsed >= (max ?? POSTGRES_INTEGER_MAX)}
+          onClick={() => onChange(String((parsed ?? 0) + 1))}
         >
           <Plus className="size-3" />
         </Button>
         <Input
           type="number"
           inputMode="numeric"
-          min={0}
-          max={maximum}
+          min={min}
+          max={max}
           step={1}
           value={value}
           aria-label={ariaLabel}
@@ -438,7 +431,7 @@ function ReleasedStepper({ value, maximum, error, ariaLabel, onChange }: Release
           onChange={(event) => onChange(event.target.value)}
         />
         <span id={hintId} className="sr-only">
-          Allowed range 0 to {maximum}.
+          {hint}
         </span>
         <Button
           type="button"
@@ -446,8 +439,8 @@ function ReleasedStepper({ value, maximum, error, ariaLabel, onChange }: Release
           variant="outline"
           className="size-7"
           aria-label={`Decrease ${ariaLabel}`}
-          disabled={parsed === 0}
-          onClick={() => onChange(String(Math.max(0, (parsed ?? 0) - 1)))}
+          disabled={parsed === null || parsed <= min}
+          onClick={() => onChange(String((parsed ?? 0) - 1))}
         >
           <Minus className="size-3" />
         </Button>
@@ -457,71 +450,6 @@ function ReleasedStepper({ value, maximum, error, ariaLabel, onChange }: Release
           {error}
         </p>
       )}
-    </div>
-  );
-}
-
-interface MetricStepperProps {
-  value: number;
-  ariaLabel: string;
-  onChange: (next: number) => void;
-  min?: number;
-  max?: number;
-}
-
-function MetricStepper({ value, ariaLabel, onChange, min = 0, max }: MetricStepperProps) {
-  // Stable id for the visually-hidden constraint hint so screen readers can
-  // announce the allowed range alongside the input via aria-describedby.
-  // useId() yields stable, hydration-safe ids across server and client.
-  const hintId = useId();
-
-  const clamp = (next: number) => {
-    const floored = Math.floor(Number.isFinite(next) ? next : min);
-    const lower = Math.max(min, floored);
-    return typeof max === "number" ? Math.min(max, lower) : lower;
-  };
-
-  const hint = typeof max === "number" ? `Allowed range ${min} to ${max}.` : `Minimum ${min}.`;
-
-  return (
-    <div className="inline-flex items-center gap-1">
-      <Button
-        type="button"
-        size="icon"
-        variant="outline"
-        className="size-7"
-        aria-label={`Increase ${ariaLabel}`}
-        disabled={typeof max === "number" && value >= max}
-        onClick={() => onChange(clamp(value + 1))}
-      >
-        <Plus className="size-3" />
-      </Button>
-      <Input
-        type="number"
-        inputMode="numeric"
-        min={min}
-        max={max}
-        step={1}
-        value={value}
-        aria-label={ariaLabel}
-        aria-describedby={hintId}
-        className="h-7 w-14 px-1 text-center text-sm"
-        onChange={(event) => onChange(clamp(Number(event.target.value)))}
-      />
-      <span id={hintId} className="sr-only">
-        {hint}
-      </span>
-      <Button
-        type="button"
-        size="icon"
-        variant="outline"
-        className="size-7"
-        aria-label={`Decrease ${ariaLabel}`}
-        disabled={value <= min}
-        onClick={() => onChange(clamp(value - 1))}
-      >
-        <Minus className="size-3" />
-      </Button>
     </div>
   );
 }

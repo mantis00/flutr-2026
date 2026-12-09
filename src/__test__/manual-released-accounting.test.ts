@@ -44,6 +44,19 @@ describe("parseNonNegativeQuantityInput", () => {
       error: "Enter a value no greater than 10.",
     });
   });
+
+  it("uses an accounting minimum without snapping the typed value up", () => {
+    expect(parseNonNegativeQuantityInput("3", 100, 7)).toEqual({
+      ok: false,
+      error: "Enter a value no less than 7.",
+    });
+    expect(parseNonNegativeQuantityInput("7", 100, 7)).toEqual({ ok: true, value: 7 });
+  });
+
+  it("defaults the minimum to zero, so existing callers are unaffected", () => {
+    expect(parseNonNegativeQuantityInput("0", 10)).toEqual({ ok: true, value: 0 });
+    expect(parseNonNegativeQuantityInput("0", 10, 0)).toEqual({ ok: true, value: 0 });
+  });
 });
 
 describe("release aggregate adjustment", () => {

@@ -44,7 +44,7 @@ export async function createNewsEntry(
 export async function updateNewsEntry(
   institutionId: number,
   id: number,
-  data: Partial<{ title: string; content: string; image_url: string; is_active: boolean }>,
+  data: Partial<{ title: string; content: string; image_url: string | null; is_active: boolean }>,
 ) {
   const [row] = await db
     .update(institution_news)

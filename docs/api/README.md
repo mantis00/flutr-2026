@@ -657,6 +657,7 @@ that release. It is intentionally independent of the shipment's aggregate
 - `title` and `content` are required. `image_url` and `is_active` are optional.
 
 `PATCH /api/tenant/news/[id]` body shape: any subset of `title`, `content`, `image_url`, `is_active`.
+Send `image_url: null` to clear a stored image; omitting the field leaves the current image alone.
 
 Response shape for list:
 

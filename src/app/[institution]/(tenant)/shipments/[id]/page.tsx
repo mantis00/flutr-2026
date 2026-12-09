@@ -54,15 +54,17 @@ import {
   type SpeciesPickerOption,
 } from "@/components/tenant/shipments/types";
 import type { SpeciesImage } from "@/lib/wingspan/images";
-
-type MetricKey =
-  | "numberReceived"
-  | "emergedInTransit"
-  | "damagedInTransit"
-  | "diseasedInTransit"
-  | "parasite"
-  | "nonEmergence"
-  | "poorEmergence";
+import {
+  confirmDiscardUnsavedChanges,
+  useUnsavedChangesWarning,
+} from "@/hooks/use-unsaved-changes-warning";
+import {
+  commitParsedMetrics,
+  deriveMetricDrafts,
+  hasRawQuantityEdits,
+  metricDraftKey,
+  type MetricKey,
+} from "@/components/tenant/shipments/metric-draft";
 
 const METRIC_TO_API: Record<MetricKey, string> = {
   numberReceived: "number_received",
@@ -91,6 +93,9 @@ export default function ShipmentDetailPage() {
   const [editing, setEditing] = useState(false);
   const [draftItems, setDraftItems] = useState<ShipmentItemRow[]>([]);
   const [releasedInputs, setReleasedInputs] = useState<Record<number, string>>({});
+  // Raw Received/loss text, keyed by `metricDraftKey`. Present only for boxes
+  // the user has touched; everything else reads its committed number.
+  const [metricInputs, setMetricInputs] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
   const [pendingRecovery, setPendingRecovery] = useState<ConflictRecoveryContext | null>(null);
 
@@ -178,6 +183,7 @@ export default function ShipmentDetailPage() {
                 .map((item) => [item.id, String(item.goodEmergence)]),
             ),
           );
+          setMetricInputs({});
           setEditing(true);
           setForceEditPrompted(false);
           setPickerOpen(false);
@@ -232,10 +238,24 @@ export default function ShipmentDetailPage() {
     [draftItems, releasedInputs],
   );
 
-  const hasInvalidReleasedDraft = useMemo(
-    () => Object.values(releasedDrafts).some((draft) => draft.value === null),
-    [releasedDrafts],
+  const metricDrafts = useMemo(
+    () => deriveMetricDrafts(draftItems, metricInputs),
+    [draftItems, metricInputs],
   );
+
+  // Gated on `editing`: outside edit mode the drafts mirror the server's rows,
+  // and a legacy out-of-range row is not a draft the user can correct.
+  const hasInvalidMetricDraft = useMemo(
+    () => editing && Object.values(metricDrafts).some((draft) => draft.value === null),
+    [editing, metricDrafts],
+  );
+
+  const hasInvalidReleasedDraft = useMemo(
+    () => editing && Object.values(releasedDrafts).some((draft) => draft.value === null),
+    [editing, releasedDrafts],
+  );
+
+  const hasInvalidDraft = hasInvalidMetricDraft || hasInvalidReleasedDraft;
 
   const accountingItems = useMemo(() => {
     if (!editing) return data?.items ?? [];
@@ -247,22 +267,29 @@ export default function ShipmentDetailPage() {
     });
   }, [data, draftItems, editing, releasedDrafts]);
 
+  // A refused entry leaves its column's last committed number in place, so
+  // every total that number feeds is reported unavailable rather than shown as
+  // an accounting figure the boxes contradict.
   const totals = useMemo(() => {
     const items = accountingItems;
-    const totalReceived = items.reduce((acc, item) => acc + item.numberReceived, 0);
-    const totalLosses = items.reduce(
-      (acc, item) =>
-        acc +
-        item.emergedInTransit +
-        item.damagedInTransit +
-        item.diseasedInTransit +
-        item.parasite +
-        item.nonEmergence +
-        item.poorEmergence,
-      0,
-    );
-    const totalReleased = hasInvalidReleasedDraft ? null : computeShipmentReleasedTotal(items);
-    const remaining = hasInvalidReleasedDraft
+    const totalReceived = hasInvalidMetricDraft
+      ? null
+      : items.reduce((acc, item) => acc + item.numberReceived, 0);
+    const totalLosses = hasInvalidMetricDraft
+      ? null
+      : items.reduce(
+          (acc, item) =>
+            acc +
+            item.emergedInTransit +
+            item.damagedInTransit +
+            item.diseasedInTransit +
+            item.parasite +
+            item.nonEmergence +
+            item.poorEmergence,
+          0,
+        );
+    const totalReleased = hasInvalidDraft ? null : computeShipmentReleasedTotal(items);
+    const remaining = hasInvalidDraft
       ? null
       : items.reduce((acc, item) => acc + computeItemRemaining(item), 0);
     return {
@@ -272,7 +299,7 @@ export default function ShipmentDetailPage() {
       remaining,
       isCompleted: items.length > 0 && remaining === 0,
     };
-  }, [accountingItems, hasInvalidReleasedDraft]);
+  }, [accountingItems, hasInvalidDraft, hasInvalidMetricDraft]);
 
   const speciesAbortRef = useRef<AbortController | null>(null);
 
@@ -338,13 +365,17 @@ export default function ShipmentDetailPage() {
           .map((item) => [item.id, String(item.goodEmergence)]),
       ),
     );
+    setMetricInputs({});
     setEditing(true);
   };
 
   const handleCancelEditing = () => {
+    // Cancel doesn't navigate, so the hook can't see it — confirm here.
+    if (isDirty && !confirmDiscardUnsavedChanges()) return;
     setEditing(false);
     setDraftItems(data?.items ?? []);
     setReleasedInputs({});
+    setMetricInputs({});
     // Reset the temp id counter so a fresh edit session starts at -1.
     tempIdCounter.current = 0;
   };
@@ -382,11 +413,21 @@ export default function ShipmentDetailPage() {
     });
   }, []);
 
-  const handleMetricChange = useCallback((itemId: number, field: MetricKey, value: number) => {
-    setDraftItems((current) =>
-      current.map((item) => (item.id === itemId ? { ...item, [field]: value } : item)),
-    );
-  }, []);
+  const handleMetricChange = useCallback(
+    (itemId: number, field: MetricKey, raw: string) => {
+      const nextInputs = { ...metricInputs, [metricDraftKey(itemId, field)]: raw };
+      setMetricInputs(nextInputs);
+      // Commit only usable numbers, and re-resolve the whole item: this edit
+      // can widen another column's bound, and a committed number that lagged
+      // behind its box would be the one that got saved. An entry that still
+      // doesn't parse keeps its last valid number, so the bounds derived from
+      // it stay computable while the raw text — and its error — stay on screen.
+      setDraftItems((current) =>
+        current.map((item) => (item.id === itemId ? commitParsedMetrics(item, nextInputs) : item)),
+      );
+    },
+    [metricInputs],
+  );
 
   const handleReleasedChange = useCallback((itemId: number, raw: string) => {
     setReleasedInputs((current) => ({ ...current, [itemId]: raw }));
@@ -400,19 +441,13 @@ export default function ShipmentDetailPage() {
     return errors;
   }, [releasedDrafts]);
 
-  const handleRemoveDraftItem = useCallback((itemId: number) => {
-    setDraftItems((current) => current.filter((item) => item.id !== itemId));
-  }, []);
-
-  const handleSave = async () => {
-    if (!data) return;
-
-    if (Object.values(releasedErrors).some(Boolean)) {
-      setErrorMessage("Correct the invalid Released values before saving.");
-      return;
-    }
-
-    const original = new Map(data.items.map((item) => [item.id, item]));
+  /**
+   * The edit session's diff against the server's values. Shared by Save and
+   * the unsaved-changes guard so there is one definition of "changed".
+   */
+  const pendingChanges = useMemo(() => {
+    const originalItems = data?.items ?? [];
+    const original = new Map(originalItems.map((item) => [item.id, item]));
     // Only consider real (positive id) draft rows when computing deletions —
     // negative ids are session-local additions, not existing rows.
     const existingDraftIds = new Set(
@@ -461,13 +496,40 @@ export default function ShipmentDetailPage() {
         poor_emergence: draft.poorEmergence,
       }));
 
-    const deleteItems = data.items
+    const deleteItems = originalItems
       .filter((item) => !existingDraftIds.has(item.id))
       .map(buildShipmentItemDeletion);
+
+    return { updateItems, addItems, deleteItems };
+  }, [data, draftItems, releasedDrafts]);
+
+  const isDirty =
+    editing &&
+    (pendingChanges.updateItems.length > 0 ||
+      pendingChanges.addItems.length > 0 ||
+      pendingChanges.deleteItems.length > 0 ||
+      hasRawQuantityEdits(data?.items ?? [], draftItems, metricInputs, releasedInputs));
+
+  useUnsavedChangesWarning(isDirty && !saving);
+
+  const handleRemoveDraftItem = useCallback((itemId: number) => {
+    setDraftItems((current) => current.filter((item) => item.id !== itemId));
+  }, []);
+
+  const handleSave = async () => {
+    if (!data) return;
+
+    if (hasInvalidDraft) {
+      setErrorMessage("Correct the invalid values before saving.");
+      return;
+    }
+
+    const { updateItems, addItems, deleteItems } = pendingChanges;
 
     if (updateItems.length === 0 && addItems.length === 0 && deleteItems.length === 0) {
       setEditing(false);
       setReleasedInputs({});
+      setMetricInputs({});
       return;
     }
 
@@ -506,6 +568,8 @@ export default function ShipmentDetailPage() {
         return;
       }
       setEditing(false);
+      setReleasedInputs({});
+      setMetricInputs({});
       tempIdCounter.current = 0;
       await loadShipment();
       // loadShipment without a signal is fine here — the post-save reload
@@ -627,7 +691,7 @@ export default function ShipmentDetailPage() {
           </CardHeader>
           <CardContent className="px-3">
             <div className="text-base font-semibold">
-              {hasInvalidReleasedDraft
+              {hasInvalidDraft
                 ? "Invalid draft"
                 : totals.isCompleted
                   ? "Completed"
@@ -635,11 +699,11 @@ export default function ShipmentDetailPage() {
             </div>
           </CardContent>
         </Card>
-        <SummaryCard label="Received" value={totals.totalReceived} />
-        <SummaryCard label="Losses" value={totals.totalLosses} />
+        <SummaryCard label="Received" value={totals.totalReceived ?? "—"} />
+        <SummaryCard label="Losses" value={totals.totalLosses ?? "—"} />
         <SummaryCard
           label="Released"
-          value={hasInvalidReleasedDraft ? "—" : formatReleasedQuantity(totals.totalReleased)}
+          value={hasInvalidDraft ? "—" : formatReleasedQuantity(totals.totalReleased)}
         />
       </div>
 
@@ -679,7 +743,7 @@ export default function ShipmentDetailPage() {
               <Button variant="outline" onClick={handleCancelEditing} disabled={saving}>
                 Cancel
               </Button>
-              <Button onClick={handleSave} disabled={saving || hasInvalidReleasedDraft}>
+              <Button onClick={handleSave} disabled={saving || hasInvalidDraft}>
                 {saving ? "Saving…" : "Save changes"}
               </Button>
             </div>
@@ -690,6 +754,7 @@ export default function ShipmentDetailPage() {
             items={editing ? draftItems : data.items}
             editing={editing}
             onMetricChange={handleMetricChange}
+            metricDrafts={metricDrafts}
             releasedInputs={releasedInputs}
             releasedErrors={releasedErrors}
             releasedDrafts={releasedDrafts}

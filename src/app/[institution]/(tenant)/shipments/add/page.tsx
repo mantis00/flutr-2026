@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Image from "next/image";
 import { useParams, useRouter } from "next/navigation";
 import { ArrowLeft, Bug, Minus, Plus, Trash2 } from "lucide-react";
@@ -29,6 +29,11 @@ import { Label } from "@/components/ui/label";
 import { cn } from "@/lib/utils";
 
 import { ROUTES } from "@/lib/routes";
+
+import {
+  confirmDiscardUnsavedChanges,
+  useUnsavedChangesWarning,
+} from "@/hooks/use-unsaved-changes-warning";
 
 import { DatePicker } from "@/components/shared/date-picker";
 import { SpeciesPickerDialog } from "@/components/tenant/shipments/species-picker-dialog";
@@ -135,6 +140,29 @@ export default function AddShipmentPage() {
   const [pendingDelete, setPendingDelete] = useState<ShipmentItemForm | null>(null);
 
   const tenantHeaders = useMemo(() => ({ "x-tenant-slug": slug }), [slug]);
+
+  // Arrival is seeded with today's date, so "pristine" is the mount value
+  // rather than an empty string.
+  const pristineArrivalDate = useRef(arrivalDate);
+
+  const isDirty =
+    supplierCode !== "" ||
+    shipmentDate !== "" ||
+    arrivalDate !== pristineArrivalDate.current ||
+    items.length > 0;
+
+  useUnsavedChangesWarning(isDirty && !submitting);
+
+  const handleBack = () => {
+    if (!isDirty) {
+      router.back();
+      return;
+    }
+    if (!confirmDiscardUnsavedChanges()) return;
+    // A push isn't a traversal, so the hook's navigate handler stays quiet and
+    // this confirm is the only prompt. router.back() would prompt twice.
+    router.push(ROUTES.tenant.shipments(slug));
+  };
 
   // Load suppliers + species in parallel.
   useEffect(() => {
@@ -361,7 +389,7 @@ export default function AddShipmentPage() {
   return (
     <div className="flex flex-col gap-6">
       <div className="space-y-1">
-        <Button variant="ghost" size="sm" className="-ml-2" onClick={() => router.back()}>
+        <Button variant="ghost" size="sm" className="-ml-2" onClick={handleBack}>
           <ArrowLeft className="size-4" />
           Back
         </Button>

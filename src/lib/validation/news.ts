@@ -17,7 +17,7 @@ export const updateNewsSchema = z
   .object({
     title: sanitizedNonEmpty(200).optional(),
     content: z.string().min(1).max(10000).transform(sanitizeText).optional(),
-    image_url: z.string().trim().url().transform(sanitizeText).optional(),
+    image_url: z.string().trim().url().transform(sanitizeText).nullable().optional(),
     is_active: z.boolean().optional(),
   })
   .strict()

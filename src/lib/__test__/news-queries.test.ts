@@ -116,6 +116,14 @@ describe("updateNewsEntry", () => {
     expect(mockUpdateWhere).toHaveBeenCalledWith(tenantAndId);
   });
 
+  it("writes an explicit null image_url through, so a cleared image is cleared", async () => {
+    mockReturning.mockResolvedValue([{ id: 3 }]);
+
+    await updateNewsEntry(TENANT_ID, 3, { image_url: null });
+
+    expect(mockSet).toHaveBeenCalledWith(expect.objectContaining({ image_url: null }));
+  });
+
   it("returns null when no row in the tenant matched", async () => {
     mockReturning.mockResolvedValue([]);
     await expect(updateNewsEntry(TENANT_ID, 3, { title: "New" })).resolves.toBeNull();
