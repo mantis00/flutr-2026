@@ -18,6 +18,7 @@ type SessionUser = {
   role: "EMPLOYEE" | "ADMIN" | "SUPERUSER";
   institutionSlug?: string;
   id: string;
+  claimsStale?: boolean;
 };
 
 function makeRequest(pathname: string, user?: SessionUser): NextAuthRequest {
@@ -156,6 +157,20 @@ describe("middleware", () => {
     });
 
     expect(handleAuthorizedRequest(req).headers.get("location")).toBeNull();
+  });
+
+  it("defers to the Node boundary instead of redirecting on claims it cannot revalidate", () => {
+    // A renamed slug, a demotion or a move leaves the Edge copy of the claims wrong, and a
+    // bare `auth()` never writes the refreshed cookie back — so enforcing a mismatch here
+    // would be permanent. The `(tenant)` layout and the services decide on refreshed rows.
+    const response = handleAuthorizedRequest(
+      makeRequest("/monarch-house/dashboard", {
+        ...makeUser("EMPLOYEE", "renamed-house"),
+        claimsStale: true,
+      }),
+    );
+
+    expect(response.headers.get("location")).toBeNull();
   });
 
   it("redirects to /unauthorized when non-superuser has no institution slug", () => {

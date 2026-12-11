@@ -7,15 +7,10 @@ import { users, institutions } from "@/lib/schema";
 import { normalizeRole } from "@/lib/authz";
 import { getUserById } from "@/lib/queries/users";
 import { logger } from "@/lib/logger";
-import authConfig from "@/auth.config";
+import authConfig, { CLAIM_TTL_SECONDS } from "@/auth.config";
 
 // Full NextAuth instance (Node runtime only — imports bcrypt and the Drizzle client).
 // Middleware must NOT import from this file; it uses `src/auth.config.ts` directly.
-
-// How long claims baked into a JWT may be trusted before they are re-read from the
-// database. Bounds how long a demoted, relocated or deleted user keeps the authority
-// they held at sign-in.
-const CLAIM_TTL_SECONDS = 60;
 
 const nowSeconds = () => Math.floor(Date.now() / 1000);
 
@@ -29,8 +24,8 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
     // and returning `null` makes @auth/core clear the session cookie outright.
     //
     // It lives here rather than in `auth.config.ts` so the Drizzle client stays out of the
-    // Edge middleware bundle. Middleware therefore keeps running the non-revalidating
-    // callback and trails a claim change by at most one request.
+    // Edge middleware bundle. Middleware cannot revalidate, so it defers any claim-based
+    // decision to this boundary once a token is past `CLAIM_TTL_SECONDS`.
     async jwt(params) {
       const { token, user } = params;
 
@@ -51,8 +46,10 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
       try {
         row = await getUserById(Number(token.sub));
       } catch (error) {
-        // Fails open on a database blip: @auth/core treats a throw here as a broken JWT and
-        // clears the cookie, so propagating would sign out every user during an outage.
+        // The session survives a database blip — @auth/core treats a throw here as a broken
+        // JWT and clears the cookie, signing out every user for the outage — but `freshAt` is
+        // deliberately left stale, so the session callback marks the claims unverified and
+        // `requireUser` denies every protected operation until a read succeeds.
         logger.error("jwt claim refresh failed", error);
         return token;
       }

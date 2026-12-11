@@ -24,7 +24,10 @@ jest.mock("@/lib/queries/users", () => ({ getUserById: jest.fn() }));
 
 import NextAuth from "next-auth";
 import type { JWT } from "next-auth/jwt";
+import type { Session } from "next-auth";
 
+import authConfig, { CLAIM_TTL_SECONDS, claimsAreStale } from "@/auth.config";
+import { AUTH_ERRORS, requireUser } from "@/lib/authz";
 import { getUserById } from "@/lib/queries/users";
 
 type JwtParams = { token: JWT; user?: unknown; trigger?: string };
@@ -183,6 +186,59 @@ describe("jwt claim revalidation", () => {
     // Throwing here would make @auth/core treat the JWT as broken and clear the cookie,
     // signing out every user for the duration of an outage.
     await expect(jwt({ token })).resolves.toBe(token);
-    expect(token.role).toBe("ADMIN");
+  });
+
+  it("does not extend the freshness window when the database read fails", async () => {
+    mockGetUserById.mockRejectedValue(new Error("connection refused"));
+    const freshAt = nowSeconds() - 120;
+
+    const result = await jwt({ token: tokenAged(120, { freshAt }) });
+
+    // The marker must not move: the claims were never verified, so the authority they
+    // carry has to stay expired rather than be renewed by the failure.
+    expect(result?.freshAt).toBe(freshAt);
+    expect(claimsAreStale(result?.freshAt)).toBe(true);
+  });
+});
+
+describe("claimsAreStale", () => {
+  it("treats a token inside the window as fresh", () => {
+    expect(claimsAreStale(nowSeconds())).toBe(false);
+  });
+
+  it("treats a token at the window boundary as stale", () => {
+    expect(claimsAreStale(nowSeconds() - CLAIM_TTL_SECONDS)).toBe(true);
+  });
+
+  it("treats an unstamped token as stale, since Edge cannot prove it fresh", () => {
+    expect(claimsAreStale(undefined)).toBe(true);
+  });
+});
+
+describe("expired authority is denied, not extended", () => {
+  const sessionCallback = authConfig.callbacks.session;
+
+  function sessionFor(token: JWT): Session {
+    return sessionCallback({
+      session: { user: {} } as Session,
+      token,
+    } as Parameters<typeof sessionCallback>[0]) as Session;
+  }
+
+  it("leaves a fresh session usable", () => {
+    const session = sessionFor(tokenAged(0));
+
+    expect(session.user.claimsStale).toBeUndefined();
+    expect(requireUser(session)).toMatchObject({ role: "ADMIN", institutionId: 7 });
+  });
+
+  it("marks an expired session's claims unverified and denies protected operations", () => {
+    const session = sessionFor(tokenAged(120));
+
+    expect(session.user.claimsStale).toBe(true);
+    // The claims are still on the session — the browser session survives the outage —
+    // but they no longer satisfy the guard every service routes through.
+    expect(session.user.role).toBe("ADMIN");
+    expect(() => requireUser(session)).toThrow(AUTH_ERRORS.UNAUTHORIZED);
   });
 });

@@ -45,6 +45,16 @@ export function handleAuthorizedRequest(req: NextAuthRequest): NextResponse {
     return NextResponse.redirect(url);
   }
 
+  // Middleware runs on Edge with no database, so it cannot revalidate claims. Once they
+  // are past their freshness window it hands every role- and tenant-based decision to the
+  // Node boundary — the `(tenant)` layout and the services — which re-read the user row.
+  // Enforcing here on claims that may be a month old is what locked staff out of a renamed
+  // slug, and a bare `auth()` never writes the refreshed cookie back, so the stale copy
+  // would never have converged on its own.
+  if (session.user.claimsStale) {
+    return NextResponse.next();
+  }
+
   // Parse path parts: [institution, section, subsection?, ...]
   const parts = req.nextUrl.pathname.split("/").filter(Boolean);
   const institutionParam = parts[0];

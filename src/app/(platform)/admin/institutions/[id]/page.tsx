@@ -1,8 +1,8 @@
 import { notFound, redirect } from "next/navigation";
 
 import { auth } from "@/auth";
-import { requireUser } from "@/lib/authz";
-import { getInstitutionById } from "@/lib/queries/institution";
+import { canCrossTenant, requireUser } from "@/lib/authz";
+import { getPlatformInstitutionById } from "@/lib/services/platform-institutions";
 import { listUsersForTenant } from "@/lib/queries/users";
 import InstitutionDetailShell from "@/components/platform/institutions/detail/institution-detail-shell";
 import type {
@@ -41,8 +41,14 @@ export default async function PlatformInstitutionPage({ params, searchParams }: 
     }
   })();
 
+  // The parent layout's platform gate cannot hold this page back — a page streams even
+  // when its layout redirects — so the role is enforced here, before any read.
+  if (!canCrossTenant(platformUser)) {
+    redirect("/");
+  }
+
   const [row, rawUsers] = await Promise.all([
-    getInstitutionById(id),
+    getPlatformInstitutionById(id),
     listUsersForTenant(id, platformUser),
   ]);
 
