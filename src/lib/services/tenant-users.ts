@@ -124,6 +124,12 @@ export async function updateTenantUser(data: UpdateUserInput) {
     throw new Error("FORBIDDEN");
   }
 
+  // A PATCH may carry a role: without this an ADMIN could promote anyone, themselves
+  // included, to SUPERUSER. `createTenantUser` gates the same way.
+  if (data.role && !canAssignRole(user, data.role, existing)) {
+    throw new Error("FORBIDDEN");
+  }
+
   const { slug, userId, ...updateData } = data;
   return updateUserForTenant(userId, tenantId, user, updateData);
 }

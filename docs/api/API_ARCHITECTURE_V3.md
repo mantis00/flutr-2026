@@ -127,7 +127,7 @@ Queries must never receive `slug`.
 ## 5. Authentication & Session
 
 - NextAuth 5, credentials provider, JWT sessions.
-- JWT carries `id`, `role`, and `institutionId`.
+- JWT carries `id`, `role`, `institutionId`, and `institutionSlug`, revalidated against the database every 60s.
 - `requireUser(session)` — throws `"UNAUTHORIZED"` if no valid session; returns `AuthenticatedUser`.
 - `AuthenticatedUser` = `{ id: number; role: UserRole; institutionId: number | null }`.
 - SUPERUSER has `institutionId = null` (or may have one for testing); `resolveTenantBySlug` does not use it — slug lookup is authoritative.

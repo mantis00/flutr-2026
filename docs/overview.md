@@ -40,9 +40,9 @@ Flutr uses a shared database with institution-level data isolation:
 
 1. User submits email/password to `/login`
 2. NextAuth credentials provider verifies via bcrypt
-3. JWT token is issued with `role` and `institutionId` claims
-4. Middleware intercepts `(tenant)` routes and checks session validity
-5. Platform pages under `/admin/*` enforce authz in the platform admin layout (`auth()` + `requireUser()` + `canCrossTenant()`)
+3. JWT token is issued with `role`, `institutionId` and `institutionSlug` claims, revalidated against the database every 60s; claims past the window that could not be re-read are denied by `requireUser`
+4. Middleware intercepts `(tenant)` routes and checks session validity; role and tenant decisions on claims it cannot revalidate are deferred to the `(tenant)` layout and the services
+5. Platform pages under `/admin/*` enforce authz in the platform admin layout and again in each page before its reads (`auth()` + `requireUser()` + `canCrossTenant()`)
 6. Server components/API routes use `auth()` to access session data
 
 ### Database Layer

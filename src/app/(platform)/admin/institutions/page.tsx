@@ -1,8 +1,28 @@
+import { redirect } from "next/navigation";
+
+import { auth } from "@/auth";
+import { canCrossTenant, requireUser } from "@/lib/authz";
 import InstitutionsClient from "@/components/platform/institutions/institutions-client";
-import { getAllInstitutions } from "@/lib/queries/institution";
+import { getPlatformInstitutions } from "@/lib/services/platform-institutions";
 
 export default async function PlatformInstitutionsPage() {
-  const raw = await getAllInstitutions();
+  // The parent layout's platform gate cannot hold this page back — a page streams even
+  // when its layout redirects — so the role is enforced here, before any read, and the
+  // read goes through the gated service rather than the query.
+  const session = await auth();
+  const user = (() => {
+    try {
+      return requireUser(session);
+    } catch {
+      redirect("/login");
+    }
+  })();
+
+  if (!canCrossTenant(user)) {
+    redirect("/");
+  }
+
+  const raw = await getPlatformInstitutions();
 
   const institutions = raw.map((i) => {
     // Derived from the `stats_active` flag, which controls public-site visibility only.

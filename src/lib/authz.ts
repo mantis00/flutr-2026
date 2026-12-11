@@ -55,11 +55,19 @@ export const AUTH_ERRORS = {
 } as const;
 
 /**
- * Throws when there is no authenticated user.
+ * Throws when there is no authenticated user, or when the session's claims are past
+ * their freshness window and could not be re-read (see `claimsAreStale` in
+ * `src/auth.config.ts`). Expired authority is never usable: a failed revalidation
+ * denies here rather than extending the role and tenant it was granted with.
+ *
  * API routes are responsible for catching this and returning 401.
  */
 export function requireUser(session: Session | null): AuthenticatedUser {
   if (!session || !session.user) {
+    throw new Error(AUTH_ERRORS.UNAUTHORIZED);
+  }
+
+  if (session.user.claimsStale) {
     throw new Error(AUTH_ERRORS.UNAUTHORIZED);
   }
 
